@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- WiX source for the vinput-agent MSI.
+     The file list is harvested by build_msi.ps1 (heat.exe) into AppFiles.wxs,
+     which defines the AppFiles component group referenced below. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="vinput-agent"
+           Language="1033"
+           Version="$(var.Version)"
+           Manufacturer="vinput-agent"
+           UpgradeCode="7B1E4C2A-5D3F-4A6B-9C8D-2E1F0A3B4C5D">
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Platform="x64"
+             Description="Virtual input layer AI desktop proxy" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of vinput-agent is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="vinput-agent" />
+      </Directory>
+    </Directory>
+
+    <Feature Id="MainFeature" Title="vinput-agent" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="DaemonService" />
+    </Feature>
+
+    <!-- Windows service running the daemon (dry-run until config.yaml is switched to live). -->
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="DaemonService" Guid="A3C1D5E7-2B4F-4C6A-8D0E-1F2A3B4C5D6E" Win64="yes">
+        <File Id="DaemonLauncher" Source="$(var.StageDir)\vinput-agent-service.cmd" KeyPath="yes" />
+        <ServiceInstall Id="VinputAgentService"
+                        Name="vinput-agent"
+                        DisplayName="vinput-agent virtual input layer"
+                        Description="Virtual display, input interception and AI desktop proxy daemon"
+                        Type="ownProcess"
+                        Start="auto"
+                        Account="LocalSystem"
+                        ErrorControl="normal"
+                        Vital="yes" />
+        <ServiceControl Id="VinputAgentServiceControl"
+                        Name="vinput-agent"
+                        Start="install"
+                        Stop="both"
+                        Remove="uninstall"
+                        Wait="yes" />
+      </Component>
+    </DirectoryRef>
+  </Product>
+</Wix>

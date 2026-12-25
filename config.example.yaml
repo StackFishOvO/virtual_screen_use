@@ -1,0 +1,63 @@
+# vinput-agent configuration example
+# dry_run defaults to true; pass --live to the daemon to perform real hardware actions.
+dry_run: true
+
+ipc:
+  socket_path: "/tmp/vinput-agent.sock"
+  token_dir: "/tmp/vinput-agent-tokens"
+
+security:
+  fingerprint_tolerance: 1
+  baseline_path: "baseline.json"
+  auth_file: "auth.json"
+  exit_hotkey: "Shift+Delete"
+  face_verify_enabled: false
+
+display:
+  virtual_width: 1920
+  virtual_height: 1080
+  refresh: 60
+
+recording:
+  mode: "time"
+  buffer_frames: 30
+  kinematics_autosave: true
+
+input:
+  intercept_on_start: true
+
+ocr:
+  engine: "auto"
+  languages: ["chi_sim", "eng"]
+  confidence_threshold: 60
+
+keyframe:
+  sample_rate_hz: 2
+  frame_diff_threshold: 0.05
+  max_interval_ms: 5000
+
+micro_model:
+  enabled: false
+
+mcp:
+  transport: "stdio"
+  sse_port: 8765
+
+watchdog:
+  enabled: true
+  interval_seconds: 1.0
+  unresponsive_timeout_seconds: 8.0
+
+runtime:
+  state_path: ""          # empty -> <socket_path>.watchdog.json
+  log_path: ""            # empty -> <socket_path>.log
+  dialog_timeout: 15.0
+
+rate_limit:
+  qps: 0                  # 0 = unlimited; applies to script/mcp roles (GUI is exempt)
+
+whitelist:
+  domains: ["localhost", "127.0.0.1", "example.com"]
+
+script:
+  allowed_methods: ["mouse.*", "key.*", "ime.*", "screen.*", "ocr.*", "rag.query", "macro.*", "kinematics.get", "kinematics.import", "kinematics.export", "display.status", "input.status", "system.wait", "system.status"]

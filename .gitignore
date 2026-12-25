@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv
+venv/
+
+# macOS
+.DS_Store
+
+# Build artifacts
+/platform/apple/build/
+/installer/dist/
+
+# OCR runtime (venv and downloaded ONNX models)
+/platform/apple/ocr/.venv
+/platform/apple/ocr/models
+
+# Runtime state, secrets and logs
+/baseline.json
+/auth.json
+/config.yaml
+*.sock
+*.sock.watchdog.json
+*.sock.log
+*.log

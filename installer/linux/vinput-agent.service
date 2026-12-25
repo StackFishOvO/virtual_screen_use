@@ -1,0 +1,13 @@
+[Unit]
+Description=vinput-agent virtual input layer daemon
+After=graphical.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/vinput-agent
+ExecStart=/usr/bin/env python3 /opt/vinput-agent/vinput-agent --config /opt/vinput-agent/config.yaml daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical.target

@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Executable entrypoint for vinput-agent (daemon / cli / script / mcp / gui)."""
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+from entrypoints.cli.main import main
+
+if __name__ == "__main__":
+    sys.exit(main())
