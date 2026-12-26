@@ -24,3 +24,13 @@ venv/
 *.sock.watchdog.json
 *.sock.log
 *.log
+
+# Windows / IDE / Test artifacts
+Thumbs.db
+desktop.ini
+.pytest_cache/
+.vscode/
+.idea/
+*.token
+*.png
+!tests/fixtures/*.png
