@@ -476,3 +476,13 @@ python3 -m unittest discover -s tests -v
 本项目仅用于在**已授权**的设备与桌面会话中执行自动化操作。请遵守目标系统与软件的使用条款，不要用于绕过
 系统安全输入保护、锁屏、UAC/提权确认或他人设备。`dry_run` 是默认安全模式，启用 `--live` 前请确认配置、
 退出热键与密码可用。
+
+
+## Windows 支持与开发文档
+
+- 新增 Windows 命名管道 IPC 与 Win32 适配器（`platform/windows/`），保留 `platform/apple/` 原版实现。
+- 详细架构、视觉分层开关（ROI / 15fps）、拟人化输入与测试说明见 [docs/windows_dev.md](docs/windows_dev.md)。
+- 运行 Windows 单元测试：
+  ```powershell
+  python -m unittest tests.test_windows_platform -v
+  ```

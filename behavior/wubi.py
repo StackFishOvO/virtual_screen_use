@@ -111,3 +111,32 @@ class WubiEncoder:
                         steps.append(KeyStep(mode="unicode_fallback", char=ch, keys=ch, delay_ms=sample_delay()))
             output.append((kind, steps))
         return output
+
+
+def humanize_typing_plan(
+    text: str,
+    *,
+    base_interval_ms: float = 80.0,
+    jitter_ratio: float = 0.2,
+    typo_rate: float = 0.02,
+    seed: int | None = None,
+) -> list[tuple[str, float, bool]]:
+    """Build a human-like typing plan with mild speed jitter and occasional self-corrected typos.
+
+    Returns a list of ``(char, delay_ms, is_typo_step)`` tuples.
+    """
+    import random
+
+    rng = random.Random(seed)
+    jitter = max(0.0, min(0.5, float(jitter_ratio)))
+    rate = max(0.0, min(0.15, float(typo_rate)))
+    nearby = "asdfghjklqwertyuiopzxcvbnm"
+    plan: list[tuple[str, float, bool]] = []
+    for ch in text:
+        delay = max(10.0, base_interval_ms * (1.0 + rng.uniform(-jitter, jitter)))
+        if rate > 0 and ch.isascii() and ch.isalpha() and rng.random() < rate:
+            wrong = rng.choice([c for c in nearby if c != ch.lower()] or ["e"])
+            plan.append((wrong, delay, True))
+            plan.append(("\b", max(40.0, base_interval_ms * 1.1), True))
+        plan.append((ch, delay, False))
+    return plan

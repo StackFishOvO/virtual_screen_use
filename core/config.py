@@ -32,6 +32,10 @@ class AgentConfig:
     sample_rate_hz: int = 2
     frame_diff_threshold: float = 0.05
     max_interval_ms: int = 5000
+    vision_mode: str = "roi_diff"  # text_only | roi_diff | full_keyframe | stream_15fps
+    roi_diff_enabled: bool = True
+    stream_fps: int = 15
+    multimodal_fallback_on_error: bool = True
     micro_model_enabled: bool = False
     mcp_transport: str = "stdio"
     mcp_sse_port: int = 8765

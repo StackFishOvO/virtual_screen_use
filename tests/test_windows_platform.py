@@ -127,5 +127,43 @@ class TestPlatformBridgeWindows(unittest.TestCase):
         self.assertEqual(bridge.restore_ime("english")["current"], "english")
 
 
+class TestNewFeatures(unittest.TestCase):
+    def test_config_roi_and_15fps_switches(self) -> None:
+        from core.config import AgentConfig
+
+        cfg = AgentConfig()
+        self.assertEqual(cfg.vision_mode, "roi_diff")
+        self.assertTrue(cfg.roi_diff_enabled)
+        self.assertEqual(cfg.stream_fps, 15)
+        self.assertTrue(cfg.multimodal_fallback_on_error)
+
+    def test_humanize_typing_plan(self) -> None:
+        from behavior.wubi import humanize_typing_plan
+
+        plan = humanize_typing_plan("hello", base_interval_ms=80.0, jitter_ratio=0.2, typo_rate=0.0, seed=42)
+        self.assertEqual(len(plan), 5)
+        for ch, delay, is_typo in plan:
+            self.assertFalse(is_typo)
+            self.assertGreaterEqual(delay, 64.0)
+            self.assertLessEqual(delay, 96.0)
+
+        plan_typo = humanize_typing_plan("abcdefghij", typo_rate=0.15, seed=1)
+        self.assertTrue(any(is_typo for _, _, is_typo in plan_typo))
+
+    def test_ai_control_request_and_reclaim(self) -> None:
+        adapter = _win.WindowsInputAdapter(user32=MagicMock())
+        pending = adapter.request_ai_control("click login", auto_approve=False)
+        self.assertEqual(pending["status"], "pending_user_approval")
+        self.assertFalse(pending["granted"])
+
+        granted = adapter.request_ai_control("click login", auto_approve=True)
+        self.assertTrue(granted["granted"])
+
+        reclaimed = adapter.reclaim_control()
+        self.assertEqual(reclaimed["status"], "reclaimed")
+        self.assertFalse(reclaimed["granted"])
+        self.assertFalse(reclaimed["intercept_active"])
+
+
 if __name__ == "__main__":
     unittest.main()

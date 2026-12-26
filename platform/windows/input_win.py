@@ -104,6 +104,8 @@ class WindowsInputAdapter:
         self._lock = threading.RLock()
         self._intercept_active = False
         self._intercept_mode = "both"
+        self._ai_control_granted = False
+        self._ai_control_reason = ""
 
     def _send_inputs(self, inputs: list[_INPUT]) -> int:
         if self._user32 is None:
@@ -210,3 +212,38 @@ class WindowsInputAdapter:
     def intercept_status(self) -> dict[str, Any]:
         with self._lock:
             return {"ok": True, "status": "ok", "active": self._intercept_active, "mode": self._intercept_mode}
+
+    def request_ai_control(self, reason: str = "", auto_approve: bool = False) -> dict[str, Any]:
+        """Request mouse/keyboard control for AI; optionally auto-approve in headless/test mode."""
+        with self._lock:
+            self._ai_control_reason = reason
+            if auto_approve:
+                self._ai_control_granted = True
+            return {
+                "ok": True,
+                "status": "granted" if self._ai_control_granted else "pending_user_approval",
+                "granted": self._ai_control_granted,
+                "reason": reason,
+            }
+
+    def release_ai_control(self) -> dict[str, Any]:
+        with self._lock:
+            self._ai_control_granted = False
+            self._ai_control_reason = ""
+            return {"ok": True, "status": "ok", "granted": False}
+
+    def reclaim_control(self) -> dict[str, Any]:
+        """Forcefully reclaim mouse/keyboard control back to the user (hotkey equivalent)."""
+        with self._lock:
+            self._ai_control_granted = False
+            self._intercept_active = False
+            return {"ok": True, "status": "reclaimed", "granted": False, "intercept_active": False}
+
+    def ai_control_status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "ok": True,
+                "status": "ok",
+                "granted": self._ai_control_granted,
+                "reason": self._ai_control_reason,
+            }
