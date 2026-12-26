@@ -38,25 +38,17 @@ class Client:
         return cls(socket_path=socket_path, token_dir=token_dir, role=role)
 
     def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
-        payload = {
-            "id": f"sdk-{uuid.uuid4().hex[:8]}",
-            "method": method,
-            "params": params or {},
-            "auth": self.token,
-        }
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(self.timeout)
-            s.connect(self.socket_path)
-            s.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-            chunks: list[bytes] = []
-            while True:
-                data = s.recv(65536)
-                if not data:
-                    break
-                chunks.append(data)
-                if b"\n" in data:
-                    break
-        resp = json.loads(b"".join(chunks).decode("utf-8", errors="replace").splitlines()[0])
+        from core.ipc_server import send_ipc_request
+
+        resp = send_ipc_request(
+            method,
+            params or {},
+            role=self.role,  # type: ignore[arg-type]
+            token=self.token,
+            socket_path=self.socket_path,
+            token_dir=self.token_dir,
+            timeout=self.timeout,
+        )
         if not resp.get("ok"):
             raise VInputError(resp.get("error", "unknown IPC error"))
         return resp.get("result")

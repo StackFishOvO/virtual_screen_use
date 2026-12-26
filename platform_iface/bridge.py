@@ -144,6 +144,29 @@ class PlatformBridge:
         self._hotkey_thread: threading.Thread | None = None
         self._hotkey_lock = threading.RLock()
 
+        # Windows adapters (lazy-imported only on win32 so macOS stays untouched)
+        self._win_display: Any = None
+        self._win_input: Any = None
+        self._win_ime: Any = None
+        self._win_hotkey: Any = None
+        if self.platform_name == "win32":
+            import importlib.util
+
+            win_init = REPO_ROOT / "platform" / "windows" / "__init__.py"
+            spec = importlib.util.spec_from_file_location(
+                "_vinput_win_platform",
+                win_init,
+                submodule_search_locations=[str(win_init.parent)],
+            )
+            if spec and spec.loader:
+                win_mod = importlib.util.module_from_spec(spec)
+                sys.modules["_vinput_win_platform"] = win_mod
+                spec.loader.exec_module(win_mod)
+                self._win_display = win_mod.WindowsDisplayAdapter()
+                self._win_input = win_mod.WindowsInputAdapter()
+                self._win_ime = win_mod.WindowsIMEAdapter()
+                self._win_hotkey = win_mod.WindowsHotkeyAdapter()
+
     # ------------------------------------------------------------------
     # Capability probing
     # ------------------------------------------------------------------
@@ -152,6 +175,13 @@ class PlatformBridge:
         return p if p.is_file() else None
 
     def probe_capabilities(self) -> dict[str, Any]:
+        if self.platform_name == "win32" and self._win_display is not None:
+            return {
+                "platform": "win32",
+                "display": {"ok": True, "status": "available", "backend": "win32_gdi"},
+                "input": {"ok": True, "status": "available", "backend": "win32_sendinput"},
+                "ime": {"ok": True, "status": "available", "backend": "win32_ime"},
+            }
         if self.platform_name != "darwin":
             return {
                 "platform": self.platform_name,
@@ -262,6 +292,8 @@ class PlatformBridge:
         refresh: int = 60,
         name: str = "VirtualScreen",
     ) -> dict[str, Any]:
+        if self._win_display is not None:
+            return self._win_display.create(width=width, height=height, refresh=refresh)
         res = self._display_request(
             {"cmd": "create", "width": int(width), "height": int(height), "refresh": float(refresh), "name": name},
             timeout=30.0,
@@ -271,17 +303,23 @@ class PlatformBridge:
         return res
 
     def display_set_primary(self, display_id: int | None = None) -> dict[str, Any]:
+        if self._win_display is not None:
+            return self._win_display.set_primary(str(display_id) if display_id is not None else None)
         payload: dict[str, Any] = {"cmd": "set_primary"}
         if display_id is not None:
             payload["display_id"] = int(display_id)
         return self._display_request(payload, timeout=25.0)
 
     def display_restore_primary(self) -> dict[str, Any]:
+        if self._win_display is not None:
+            return {"ok": True, "status": "ok", "is_primary": False, "baseline_restored": True}
         if not self._display_alive():
             return {"ok": True, "status": "not_running", "is_primary": False, "baseline_restored": True}
         return self._display_request({"cmd": "restore_primary"}, timeout=20.0)
 
     def display_status(self) -> dict[str, Any]:
+        if self._win_display is not None:
+            return self._win_display.status()
         if self.platform_name != "darwin":
             return {"ok": False, "status": "unsupported", "error": f"display status not implemented on {self.platform_name}"}
         if self._display_alive():
@@ -292,6 +330,8 @@ class PlatformBridge:
         return _run_json([str(binary), "--probe"])
 
     def display_release(self) -> dict[str, Any]:
+        if self._win_display is not None:
+            return self._win_display.destroy()
         if not self._display_alive():
             self._display_has_vd = False
             return {"ok": True, "status": "not_running", "released": False, "baseline_restored": True, "is_primary": False}
@@ -329,6 +369,8 @@ class PlatformBridge:
         Returns `png_bytes` (and optionally `thumb_bytes`, a 320x180 8-bit gray buffer).
         Never fabricates frame data; failures return ok=False with status.
         """
+        if self._win_display is not None:
+            return self._win_display.screenshot(out_path=out_path)
         if self.platform_name != "darwin":
             return {"ok": False, "status": "unsupported", "error": f"capture not implemented on {self.platform_name}"}
         cleanup: list[Path] = []
@@ -506,6 +548,8 @@ class PlatformBridge:
     # IME (Apple Carbon TIS)
     # ------------------------------------------------------------------
     def ime_status(self) -> dict[str, Any]:
+        if self._win_ime is not None:
+            return self._win_ime.status()
         if self.platform_name != "darwin":
             return {"ok": False, "status": "unsupported", "error": f"IME status not implemented on {self.platform_name}"}
         binary = self._bin("vscreen_ime")
@@ -514,6 +558,8 @@ class PlatformBridge:
         return _run_json([str(binary), "--status"])
 
     def switch_ime_wubi(self) -> dict[str, Any]:
+        if self._win_ime is not None:
+            return self._win_ime.switch("wubi")
         if self.platform_name != "darwin":
             return {"ok": False, "status": "unsupported", "error": f"IME switch not implemented on {self.platform_name}"}
         binary = self._bin("vscreen_ime")
@@ -522,6 +568,8 @@ class PlatformBridge:
         return _run_json([str(binary), "--switch-wubi"])
 
     def restore_ime(self, source_id: str) -> dict[str, Any]:
+        if self._win_ime is not None:
+            return self._win_ime.switch(source_id)
         if self.platform_name != "darwin":
             return {"ok": False, "status": "unsupported", "error": f"IME restore not implemented on {self.platform_name}"}
         binary = self._bin("vscreen_ime")
@@ -643,6 +691,8 @@ class PlatformBridge:
             thread.join(timeout=1.0)
 
     def intercept_stop(self) -> dict[str, Any]:
+        if self._win_input is not None:
+            return self._win_input.intercept_off()
         with self._input_lock:
             proc = self._input_proc
             if proc is None or proc.poll() is not None:
@@ -654,6 +704,8 @@ class PlatformBridge:
             return {"ok": True, "status": "ok", "was_active": True, "pid": pid}
 
     def intercept_alive(self) -> bool:
+        if self._win_input is not None:
+            return bool(self._win_input.intercept_status().get("active"))
         proc = self._input_proc
         return proc is not None and proc.poll() is None
 
@@ -849,6 +901,8 @@ class PlatformBridge:
             thread.join(timeout=1.0)
 
     def hotkey_stop(self) -> dict[str, Any]:
+        if self._win_hotkey is not None:
+            return self._win_hotkey.stop()
         with self._hotkey_lock:
             proc = self._hotkey_proc
             if proc is None or proc.poll() is not None:
@@ -859,6 +913,8 @@ class PlatformBridge:
             return {"ok": True, "status": "ok", "was_active": True, "pid": pid}
 
     def hotkey_alive(self) -> bool:
+        if self._win_hotkey is not None:
+            return bool(self._win_hotkey.status().get("active"))
         proc = self._hotkey_proc
         return proc is not None and proc.poll() is None
 
