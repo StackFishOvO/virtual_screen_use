@@ -1,6 +1,7 @@
 // vscreen_input.swift — Production Apple input adapter (TCC probe, mouse/key injection, interception, Secure Input guard)
 // Modes:
 //   --probe                                                      Report TCC & Secure Input state (JSON)
+//   --position                                                   Report current global pointer position (JSON)
 //   --move <x> <y>                                               Move cursor via CGWarpMouseCursorPosition + mouseMoved event
 //   --click <x> <y> [--button left|right] [--target-pid <pid>]   Click at (x, y); restores original cursor unless --no-restore
 //   --type-unicode <text> [--target-pid <pid>]                   Inject Unicode characters via CGEventPost / CGEventPostToPid
@@ -361,6 +362,12 @@ if mode == "--probe" {
         "post_event_access": post,
         "secure_input_enabled": secure,
     ])
+    exit(0)
+}
+
+if mode == "--position" {
+    let point = CGEvent(source: nil)?.location ?? .zero
+    emitJSON(["ok": true, "status": "ok", "x": Double(point.x), "y": Double(point.y)])
     exit(0)
 }
 

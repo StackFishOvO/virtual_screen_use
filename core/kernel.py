@@ -91,15 +91,22 @@ class AgentKernel:
             if self.config.auth_file
             else Path(self.config.baseline_path).resolve().parent / "auth.json"
         )
+        sock_str = str(self.config.socket_path)
+        if sock_str.startswith("\\\\.\\pipe\\"):
+            import tempfile
+            pipe_name = sock_str.split("\\")[-1] or "vinput-agent"
+            base = Path(tempfile.gettempdir()) / pipe_name
+        else:
+            base = Path(sock_str)
         self.log_file = (
             Path(self.config.log_path)
             if self.config.log_path
-            else Path(f"{self.config.socket_path}.log")
+            else Path(f"{base}.log")
         )
         self.state_file = (
             Path(self.config.state_path)
             if self.config.state_path
-            else Path(f"{self.config.socket_path}.watchdog.json")
+            else Path(f"{base}.watchdog.json")
         )
         self._log_lock = threading.Lock()
 
@@ -121,6 +128,8 @@ class AgentKernel:
         self.virtual_display_ready: bool = False
         self.virtual_display_id: int | None = None
         self.virtual_is_primary: bool = False
+        self.display_mode: str = "unknown"
+        self.display_is_virtual: bool = False
         self.current_ime: str = "english"
         self.ime_restore_source: str | None = None
         self.fingerprint = collect_fingerprint()
@@ -234,11 +243,14 @@ class AgentKernel:
             self._log_event("startup_begin", {"dry_run": dry, "baseline_path": str(self.config.baseline_path)})
 
             # Step 1: machine fingerprint baseline gate.
-            verdict = verify_baseline_file(
-                self.config.baseline_path,
-                tolerance=self.config.fingerprint_tolerance,
-                current=self.fingerprint,
-            )
+            if getattr(self.config, "skip_fingerprint_check", False):
+                verdict = {"ok": True, "status": "skipped", "changed_count": 0, "tolerance": self.config.fingerprint_tolerance}
+            else:
+                verdict = verify_baseline_file(
+                    self.config.baseline_path,
+                    tolerance=self.config.fingerprint_tolerance,
+                    current=self.fingerprint,
+                )
             self.fingerprint_verdict = verdict
             self.fingerprint_ok = bool(verdict.get("ok"))
             steps.append(
@@ -967,6 +979,13 @@ class AgentKernel:
                 self.virtual_display_ready = True
                 self.virtual_display_id = int(res["display_id"]) if res.get("display_id") is not None else None
                 self.virtual_is_primary = bool(res.get("is_primary", False))
+                is_virtual = res.get("is_virtual")
+                if is_virtual is None:
+                    is_virtual = getattr(self.bridge, "platform_name", "") != "win32"
+                self.display_is_virtual = bool(is_virtual)
+                self.display_mode = str(
+                    res.get("mode") or ("virtual" if self.display_is_virtual else "primary_fallback")
+                )
                 res.setdefault("display_id", self.virtual_display_id)
                 res.setdefault("width", w)
                 res.setdefault("height", h)
@@ -992,14 +1011,18 @@ class AgentKernel:
                 st = self.bridge.display_status()
                 if st.get("ok"):
                     self.virtual_is_primary = bool(st.get("is_primary", False))
+                    self.display_mode = str(st.get("mode", self.display_mode))
+                    self.display_is_virtual = bool(st.get("is_virtual", self.display_is_virtual))
                     return {
                         "ok": True,
-                        "ready": bool(self.virtual_display_ready and st.get("virtual_display_active", False)),
+                        "ready": bool(self.virtual_display_ready and st.get("virtual_display_active", st.get("ready", False))),
                         "is_primary": self.virtual_is_primary,
-                        "resolution": resolution,
-                        "display_id": st.get("virtual_display_id"),
+                        "resolution": st.get("resolution", resolution),
+                        "display_id": st.get("virtual_display_id", st.get("display_id")),
                         "active_displays": st.get("active_displays", []),
                         "platform_status": st.get("status", "unknown"),
+                        "mode": st.get("mode", "virtual"),
+                        "is_virtual": bool(st.get("is_virtual", True)),
                         "dry_run": False,
                     }
             caps = self.bridge.probe_capabilities().get("display", {})
@@ -1010,6 +1033,8 @@ class AgentKernel:
                 "resolution": resolution,
                 "display_id": self.virtual_display_id if not dry else None,
                 "platform_status": "dry_run" if dry else caps.get("status", "unknown"),
+                "mode": self.display_mode if not dry else "dry_run",
+                "is_virtual": self.display_is_virtual if not dry else False,
                 "dry_run": dry,
             }
 
@@ -1035,6 +1060,7 @@ class AgentKernel:
                 on_exit=self._on_intercept_exit,
                 hotkey_code=int(hk["key_code"]),
                 hotkey_shift=bool(hk["shift"]),
+                hotkey_spec=self.config.exit_hotkey,
             )
             if res.get("ok"):
                 self.intercept_active = True
@@ -1146,6 +1172,11 @@ class AgentKernel:
             return {"ok": True, "status": "ok", **base, "injected": True}
 
         if method == "mouse.position":
+            if not dry:
+                query = getattr(self.bridge, "mouse_position", None)
+                pos = query() if callable(query) else {"ok": False}
+                if pos.get("ok"):
+                    self.cursor = (int(pos["x"]), int(pos["y"]))
             return {"x": self.cursor[0], "y": self.cursor[1]}
 
         # --- 6.4 Keyboard & IME ---
@@ -1434,6 +1465,9 @@ class AgentKernel:
                 "intercept_active": bool(self.intercept_active),
                 "virtual_display_ready": bool(self.virtual_display_ready),
                 "virtual_is_primary": bool(self.virtual_is_primary),
+                "display_target_ready": bool(self.virtual_display_ready),
+                "display_mode": self.display_mode,
+                "display_is_virtual": bool(self.display_is_virtual),
                 "fingerprint_ok": bool(self.fingerprint_ok),
                 "recording_mode": self.recorder.recording_mode,
                 "recording": bool(self.recording_enabled),
@@ -1736,10 +1770,20 @@ class AgentKernel:
             }
         cur = status.get("current_source_id")
         wubi_id = status.get("wubi_source_id")
+        wubi_available = bool(
+            status.get("wubi_available", status.get("wubi_installed", status.get("status") == "available"))
+        ) and bool(wubi_id)
         if cur and cur != wubi_id:
             self.ime_restore_source = str(cur)
             self.current_ime = "english"
         if target == "wubi":
+            if not wubi_available:
+                return {
+                    "ok": False,
+                    "status": "unavailable",
+                    "error": status.get("error") or "Wubi input source is not installed or not enabled on this machine",
+                    "current": self.current_ime,
+                }
             if cur == wubi_id:
                 self.current_ime = "wubi"
                 return {"ok": True, "status": "ok", "current": "wubi", "source_id": cur}
@@ -1844,7 +1888,7 @@ class AgentKernel:
                 if initial_source and initial_source != wubi_id:
                     self.ime_restore_source = str(initial_source)
             else:
-                if needs_wubi:
+                if needs_wubi and ime_mode != "auto":
                     err = (status or {}).get("error") or "IME status unavailable"
                     return {
                         "ok": False,
@@ -1855,6 +1899,48 @@ class AgentKernel:
                         "ime": ime_mode,
                         "segments": segments_summary,
                     }
+        wubi_fallback = False
+        wubi_available = False
+        if status and status.get("ok"):
+            wubi_available = bool(
+                status.get("wubi_available", status.get("wubi_installed", status.get("status") == "available"))
+            ) and bool(wubi_id)
+        if needs_wubi and (status is None or not status.get("ok") or not wubi_available):
+            if ime_mode == "wubi":
+                err = (status or {}).get("error") or "Wubi input source is not installed or not enabled on this machine"
+                return {
+                    "ok": False,
+                    "status": "wubi_unavailable" if (status and status.get("ok")) else (status or {}).get("status", "error"),
+                    "error": f"cannot type Chinese via Wubi: {err}",
+                    "injected_len": 0,
+                    "planned_len": planned_len,
+                    "ime": ime_mode,
+                    "needs_wubi": needs_wubi,
+                    "segments": segments_summary,
+                }
+            # ime='auto': degrade to Unicode injection instead of failing outright.
+            fallback_ops: list[dict[str, Any]] = []
+            for op in ops:
+                if op["op"] == "wubi":
+                    step = op["step"]
+                    fallback_ops.append(
+                        {
+                            "op": "unicode",
+                            "text": step.char,
+                            "delay_ms": step.delay_ms,
+                            "source": "wubi_unavailable_unicode_fallback",
+                        }
+                    )
+                else:
+                    fallback_ops.append(op)
+            ops = fallback_ops
+            needs_wubi = False
+            wubi_fallback = True
+            for seg in segments_summary:
+                for step_info in seg["steps"]:
+                    if step_info.get("mode") == "wubi":
+                        step_info["mode"] = "unicode_fallback"
+                        step_info["keys"] = ""
         english_source = self.ime_restore_source or DEFAULT_ENGLISH_SOURCE
         if status and status.get("ok") and status.get("current_source_id") not in (None, wubi_id):
             english_source = str(status.get("current_source_id"))
@@ -1948,6 +2034,7 @@ class AgentKernel:
             "planned_len": planned_len,
             "ime": ime_mode,
             "needs_wubi": needs_wubi,
+            "wubi_fallback": wubi_fallback,
             "ime_restored": ime_restored,
             "segments": segments_summary,
             "injected": fail is None and injected_len > 0,

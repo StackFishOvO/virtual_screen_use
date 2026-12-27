@@ -1,0 +1,13 @@
+{
+  "name": "vinput-agent",
+  "version": "0.2.0",
+  "description": "Node.js SDK for the vinput-agent IPC protocol (POSIX sockets and Windows named pipes)",
+  "main": "index.js",
+  "files": [
+    "index.js"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "UNLICENSED"
+}

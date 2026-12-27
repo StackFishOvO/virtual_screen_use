@@ -60,7 +60,7 @@ def parse_hotkey_spec(spec: str) -> dict[str, Any]:
             norm = "alt"
         elif token == "shift":
             norm = "shift"
-        elif token in ("cmd", "command", "meta"):
+        elif token in ("cmd", "command", "meta", "win", "windows", "super"):
             norm = "cmd"
         else:
             raise ValueError(f"unsupported hotkey modifier: {token!r} in {spec!r}")
@@ -176,11 +176,41 @@ class PlatformBridge:
 
     def probe_capabilities(self) -> dict[str, Any]:
         if self.platform_name == "win32" and self._win_display is not None:
+            display_status = self._win_display.status()
+            ime_status = self._win_ime.status() if self._win_ime is not None else {"ok": False, "status": "unsupported"}
+            input_status = self._win_input.intercept_status()
             return {
                 "platform": "win32",
-                "display": {"ok": True, "status": "available", "backend": "win32_gdi"},
-                "input": {"ok": True, "status": "available", "backend": "win32_sendinput"},
-                "ime": {"ok": True, "status": "available", "backend": "win32_ime"},
+                "display": {
+                    "ok": bool(display_status.get("ok")),
+                    "status": "available" if display_status.get("ok") else display_status.get("status", "unavailable"),
+                    "backend": "win32_gdi",
+                    "mode": display_status.get("mode", "unknown"),
+                    "is_virtual": bool(display_status.get("is_virtual", False)),
+                    "ready": bool(display_status.get("ready", False)),
+                    "note": display_status.get("note", ""),
+                },
+                "input": {
+                    "ok": True,
+                    "status": "available",
+                    "backend": "win32_sendinput",
+                    "intercept_backend": "win32_low_level_hooks",
+                    "in_process": True,
+                },
+                "intercept": {
+                    "ok": bool(input_status.get("ok", True)),
+                    "status": "available",
+                    "backend": "win32_low_level_hooks",
+                    "active": bool(input_status.get("active")),
+                    "in_process": True,
+                },
+                "ime": {
+                    "ok": bool(ime_status.get("ok")),
+                    "status": "available" if ime_status.get("ok") else ime_status.get("status", "unavailable"),
+                    "backend": "win32_imm32",
+                    "wubi_available": bool(ime_status.get("wubi_available", False)),
+                },
+                "hotkey": {"ok": True, "status": "available", "backend": "win32_register_hotkey", "in_process": True},
             }
         if self.platform_name != "darwin":
             return {
@@ -312,7 +342,17 @@ class PlatformBridge:
 
     def display_restore_primary(self) -> dict[str, Any]:
         if self._win_display is not None:
-            return {"ok": True, "status": "ok", "is_primary": False, "baseline_restored": True}
+            # The Windows backend targets the primary display rather than changing
+            # the system's primary display, so restoring is an honest no-op.
+            st = self._win_display.status()
+            return {
+                "ok": True,
+                "status": "ok",
+                "is_primary": False,
+                "baseline_restored": True,
+                "mode": st.get("mode", "unknown"),
+                "note": "primary fallback: no display topology was changed",
+            }
         if not self._display_alive():
             return {"ok": True, "status": "not_running", "is_primary": False, "baseline_restored": True}
         return self._display_request({"cmd": "restore_primary"}, timeout=20.0)
@@ -341,6 +381,8 @@ class PlatformBridge:
         return res
 
     def display_daemon_pid(self) -> int | None:
+        if self._win_display is not None:
+            return os.getpid() if self._win_display.status().get("ready") else None
         proc = self._display_proc
         return proc.pid if proc is not None and proc.poll() is None else None
 
@@ -370,7 +412,7 @@ class PlatformBridge:
         Never fabricates frame data; failures return ok=False with status.
         """
         if self._win_display is not None:
-            return self._win_display.screenshot(out_path=out_path)
+            return self._win_display.screenshot(out_path=out_path, with_thumb=with_thumb)
         if self.platform_name != "darwin":
             return {"ok": False, "status": "unsupported", "error": f"capture not implemented on {self.platform_name}"}
         cleanup: list[Path] = []
@@ -423,7 +465,21 @@ class PlatformBridge:
             return None, {"ok": False, "status": "unsupported", "error": "vscreen_input not built; run scripts/build.sh"}
         return binary, None
 
+    def mouse_position(self) -> dict[str, Any]:
+        """Return the real global pointer position when the platform supports it."""
+        if self._win_input is not None:
+            return self._win_input.mouse_position()
+        binary, err = self._input_bin_or_error()
+        if err:
+            return err
+        return _run_json([str(binary), "--position"])
+
     def inject_move(self, x: int, y: int, target_pid: int | None = None) -> dict[str, Any]:
+        if self._win_input is not None:
+            blocked = self._win_input.check_target_pid(target_pid)
+            if blocked:
+                return blocked
+            return self._win_input.mouse_move(x, y)
         binary, err = self._input_bin_or_error()
         if err:
             return err
@@ -440,6 +496,19 @@ class PlatformBridge:
         target_pid: int | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
+        if self._win_input is not None:
+            blocked = self._win_input.check_target_pid(target_pid)
+            if blocked:
+                return blocked
+            if not points:
+                return {"ok": False, "status": "error", "error": "mouse path is empty"}
+            rows = [
+                (float(row[0]), float(row[1]), float(row[2]) if len(row) > 2 else 0.0)
+                for row in points
+            ]
+            res = self._win_input.mouse_move_path(rows, drag=drag)
+            res["points"] = len(rows)
+            return res
         binary, err = self._input_bin_or_error()
         if err:
             return err
@@ -471,6 +540,11 @@ class PlatformBridge:
         button: str = "left",
         restore_cursor: bool = False,
     ) -> dict[str, Any]:
+        if self._win_input is not None:
+            blocked = self._win_input.check_target_pid(target_pid)
+            if blocked:
+                return blocked
+            return self._win_input.mouse_click(x, y, button=button)
         binary, err = self._input_bin_or_error()
         if err:
             return err
@@ -486,6 +560,11 @@ class PlatformBridge:
         return _run_json(cmd)
 
     def inject_type_unicode(self, text: str, target_pid: int | None = None) -> dict[str, Any]:
+        if self._win_input is not None:
+            blocked = self._win_input.check_target_pid(target_pid)
+            if blocked:
+                return blocked
+            return self._win_input.type_text(text)
         binary, err = self._input_bin_or_error()
         if err:
             return err
@@ -502,6 +581,11 @@ class PlatformBridge:
         delay_ms: float | None = None,
         target_pid: int | None = None,
     ) -> dict[str, Any]:
+        if self._win_input is not None:
+            blocked = self._win_input.check_target_pid(target_pid)
+            if blocked:
+                return blocked
+            return self._win_input.type_ascii(text, delay_ms=delay_ms)
         binary, err = self._input_bin_or_error()
         if err:
             return err
@@ -515,6 +599,11 @@ class PlatformBridge:
         return _run_json(cmd, timeout=timeout)
 
     def inject_combo(self, keys: list[str], target_pid: int | None = None) -> dict[str, Any]:
+        if self._win_input is not None:
+            blocked = self._win_input.check_target_pid(target_pid)
+            if blocked:
+                return blocked
+            return self._win_input.key_combo(keys)
         binary, err = self._input_bin_or_error()
         if err:
             return err
@@ -532,6 +621,11 @@ class PlatformBridge:
         down: bool | None = None,
         target_pid: int | None = None,
     ) -> dict[str, Any]:
+        if self._win_input is not None:
+            blocked = self._win_input.check_target_pid(target_pid)
+            if blocked:
+                return blocked
+            return self._win_input.key_press(code, down=True if down is None else bool(down))
         binary, err = self._input_bin_or_error()
         if err:
             return err
@@ -588,9 +682,19 @@ class PlatformBridge:
         on_exit: Callable[[int | None], None] | None = None,
         hotkey_code: int = 51,
         hotkey_shift: bool = True,
+        hotkey_spec: str | None = None,
     ) -> dict[str, Any]:
         if mode not in ("mouse", "keyboard", "both"):
             return {"ok": False, "status": "error", "error": f"invalid intercept mode: {mode}"}
+        if self._win_input is not None:
+            return self._win_input.intercept_on(
+                mode,
+                on_event=on_event,
+                on_exit=on_exit,
+                hotkey_spec=hotkey_spec,
+                hotkey_code=hotkey_code,
+                hotkey_shift=hotkey_shift,
+            )
         binary, err = self._input_bin_or_error()
         if err:
             return err
@@ -710,6 +814,10 @@ class PlatformBridge:
         return proc is not None and proc.poll() is None
 
     def intercept_pid(self) -> int | None:
+        if self._win_input is not None:
+            # Windows hooks live in the kernel process; the kernel itself is the
+            # kill target if the watchdog must forcibly release input.
+            return os.getpid() if self._win_input.intercept_status().get("active") else None
         proc = self._input_proc
         return proc.pid if proc is not None and proc.poll() is None else None
 
@@ -730,6 +838,15 @@ class PlatformBridge:
         written. When ``hotkey`` is given, the stored hotkey spec is aligned with the
         kernel's configured exit hotkey (``make_auth`` hardcodes shift+delete).
         """
+        if self.platform_name == "win32":
+            path = Path(auth_file)
+            if path.is_file() and not overwrite:
+                return {"ok": True, "status": "ok", "created": False, "auth_file": str(path)}
+            from security.password import make_password_config
+            path.parent.mkdir(parents=True, exist_ok=True)
+            cfg = make_password_config(pin)
+            cfg.save(path)
+            return {"ok": True, "status": "ok", "created": True, "auth_file": str(path)}
         if self.platform_name != "darwin":
             return {"ok": False, "status": "unsupported", "error": f"auth helper not implemented on {self.platform_name}"}
         path = Path(auth_file)
@@ -773,6 +890,13 @@ class PlatformBridge:
         on_line: Callable[[str], None] | None = None,
         dialog_timeout: float = 15.0,
     ) -> dict[str, Any]:
+        if self._win_hotkey is not None:
+            return self._win_hotkey.start(
+                str(auth_file),
+                hotkey,
+                on_line=on_line,
+                dialog_timeout=dialog_timeout,
+            )
         if self.platform_name != "darwin":
             return {"ok": False, "status": "unsupported", "error": f"hotkey daemon not implemented on {self.platform_name}"}
         binary = self._bin("hotkey_daemon")
@@ -830,8 +954,7 @@ class PlatformBridge:
             if not registered:
                 detail = " | ".join(initial_lines[-3:])
                 self._reap_hotkey_proc(force=True)
-                status = "permission_required" if "FAILED" in detail else "error"
-                return {"ok": False, "status": status, "error": f"hotkey registration failed: {detail}"}
+                return {"ok": False, "status": "error", "error": f"hotkey registration failed: {detail}"}
 
             def _reader() -> None:
                 try:
@@ -919,5 +1042,8 @@ class PlatformBridge:
         return proc is not None and proc.poll() is None
 
     def hotkey_pid(self) -> int | None:
+        if self._win_hotkey is not None:
+            # In-process hotkey handling: the kernel process holds the registration.
+            return os.getpid() if self._win_hotkey.status().get("active") else None
         proc = self._hotkey_proc
         return proc.pid if proc is not None and proc.poll() is None else None

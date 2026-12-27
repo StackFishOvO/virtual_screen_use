@@ -13,6 +13,7 @@ import time
 import uuid
 from typing import Any
 
+from .config import DEFAULT_SOCKET_PATH, DEFAULT_TOKEN_DIR
 from .kernel import AgentKernel
 from .session import Role, read_token
 
@@ -91,6 +92,7 @@ class _WinNamedPipeServer:
         self.pipe_name = _normalize_pipe_name(pipe_name)
         self.kernel = kernel
         self._stop_event = threading.Event()
+        self._ready_event = threading.Event()
         self._threads: list[threading.Thread] = []
 
     def _create_pipe(self) -> int:
@@ -136,8 +138,10 @@ class _WinNamedPipeServer:
         while not self._stop_event.is_set():
             handle = self._create_pipe()
             if handle == self.INVALID_HANDLE_VALUE:
+                self._ready_event.set()
                 time.sleep(0.05)
                 continue
+            self._ready_event.set()
             connected = bool(self._k32.ConnectNamedPipe(handle, None))
             if not connected:
                 err = self._ctypes.get_last_error()
@@ -205,6 +209,8 @@ class IPCServer:
         if background:
             self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
             self._thread.start()
+            if _IS_WINDOWS and hasattr(self._server, "_ready_event"):
+                self._server._ready_event.wait(timeout=2.0)
         else:
             try:
                 self._server.serve_forever()
@@ -274,8 +280,8 @@ def send_ipc_request(
     *,
     role: Role = "script",
     token: str | None = None,
-    socket_path: str = "/tmp/vinput-agent.sock",
-    token_dir: str = "/tmp/vinput-agent-tokens",
+    socket_path: str = DEFAULT_SOCKET_PATH,
+    token_dir: str = DEFAULT_TOKEN_DIR,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Send one JSON Lines request to the running kernel IPC server."""

@@ -5,10 +5,16 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+import sys
+import tempfile
 from typing import Any
 
-DEFAULT_SOCKET_PATH = "/tmp/vinput-agent.sock"
-DEFAULT_TOKEN_DIR = "/tmp/vinput-agent-tokens"
+if sys.platform == "win32":
+    DEFAULT_SOCKET_PATH = r"\\.\pipe\vinput-agent"
+    DEFAULT_TOKEN_DIR = str(Path(tempfile.gettempdir()) / "vinput-agent-tokens")
+else:
+    DEFAULT_SOCKET_PATH = "/tmp/vinput-agent.sock"
+    DEFAULT_TOKEN_DIR = "/tmp/vinput-agent-tokens"
 
 
 @dataclass
@@ -16,6 +22,7 @@ class AgentConfig:
     socket_path: str = DEFAULT_SOCKET_PATH
     token_dir: str = DEFAULT_TOKEN_DIR
     fingerprint_tolerance: int = 1
+    skip_fingerprint_check: bool = False
     baseline_path: str = "baseline.json"
     auth_file: str = ""
     exit_hotkey: str = "Shift+Delete"
@@ -25,6 +32,8 @@ class AgentConfig:
     refresh: int = 60
     recording_mode: str = "time"
     buffer_frames: int = 30
+    buffer_width: int = 1280
+    buffer_height: int = 720
     kinematics_autosave: bool = True
     intercept_on_start: bool = True
     ocr_engine: str = "auto"
@@ -156,6 +165,7 @@ def load_config(path: str | Path | None = None) -> AgentConfig:
     cfg.socket_path = str(ipc.get("socket_path", cfg.socket_path))
     cfg.token_dir = str(ipc.get("token_dir", cfg.token_dir))
     cfg.fingerprint_tolerance = int(sec.get("fingerprint_tolerance", cfg.fingerprint_tolerance))
+    cfg.skip_fingerprint_check = bool(sec.get("skip_fingerprint_check", cfg.skip_fingerprint_check))
     cfg.baseline_path = str(sec.get("baseline_path", cfg.baseline_path))
     cfg.auth_file = str(sec.get("auth_file", cfg.auth_file))
     cfg.exit_hotkey = str(sec.get("exit_hotkey", cfg.exit_hotkey))
@@ -165,6 +175,8 @@ def load_config(path: str | Path | None = None) -> AgentConfig:
     cfg.refresh = int(disp.get("refresh", cfg.refresh))
     cfg.recording_mode = str(rec.get("mode", cfg.recording_mode))
     cfg.buffer_frames = int(rec.get("buffer_frames", cfg.buffer_frames))
+    cfg.buffer_width = int(rec.get("buffer_width", cfg.buffer_width))
+    cfg.buffer_height = int(rec.get("buffer_height", cfg.buffer_height))
     cfg.kinematics_autosave = bool(rec.get("kinematics_autosave", cfg.kinematics_autosave))
     cfg.intercept_on_start = bool(inp.get("intercept_on_start", cfg.intercept_on_start))
     cfg.ocr_engine = str(ocr.get("engine", cfg.ocr_engine))
@@ -173,6 +185,10 @@ def load_config(path: str | Path | None = None) -> AgentConfig:
     cfg.sample_rate_hz = int(kf.get("sample_rate_hz", cfg.sample_rate_hz))
     cfg.frame_diff_threshold = float(kf.get("frame_diff_threshold", cfg.frame_diff_threshold))
     cfg.max_interval_ms = int(kf.get("max_interval_ms", cfg.max_interval_ms))
+    cfg.vision_mode = str(kf.get("vision_mode", cfg.vision_mode))
+    cfg.roi_diff_enabled = bool(kf.get("roi_diff_enabled", cfg.roi_diff_enabled))
+    cfg.stream_fps = int(kf.get("stream_fps", cfg.stream_fps))
+    cfg.multimodal_fallback_on_error = bool(kf.get("multimodal_fallback_on_error", cfg.multimodal_fallback_on_error))
     cfg.micro_model_enabled = bool(mm.get("enabled", cfg.micro_model_enabled))
     cfg.mcp_transport = str(mcp.get("transport", cfg.mcp_transport))
     cfg.mcp_sse_port = int(mcp.get("sse_port", cfg.mcp_sse_port))

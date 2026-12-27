@@ -29,7 +29,7 @@ func parseHotkeySpec(_ spec: String) -> (keyCode: UInt32, modifiers: UInt32, nor
         case "ctrl", "control": mods |= UInt32(controlKey)
         case "alt", "option": mods |= UInt32(optionKey)
         case "shift": mods |= UInt32(shiftKey)
-        case "cmd", "command", "meta": mods |= UInt32(cmdKey)
+        case "cmd", "command", "meta", "win", "windows", "super": mods |= UInt32(cmdKey)
         default: return nil
         }
     }
@@ -46,6 +46,9 @@ func parseHotkeySpec(_ spec: String) -> (keyCode: UInt32, modifiers: UInt32, nor
         "5": kVK_ANSI_5, "6": kVK_ANSI_6, "7": kVK_ANSI_7, "8": kVK_ANSI_8, "9": kVK_ANSI_9,
         "f1": kVK_F1, "f2": kVK_F2, "f3": kVK_F3, "f4": kVK_F4, "f5": kVK_F5, "f6": kVK_F6,
         "f7": kVK_F7, "f8": kVK_F8, "f9": kVK_F9, "f10": kVK_F10, "f11": kVK_F11, "f12": kVK_F12,
+        "=": kVK_ANSI_Equal, "-": kVK_ANSI_Minus, "]": kVK_ANSI_RightBracket, "[": kVK_ANSI_LeftBracket,
+        "'": kVK_ANSI_Quote, ";": kVK_ANSI_Semicolon, "\\": kVK_ANSI_Backslash, ",": kVK_ANSI_Comma,
+        "/": kVK_ANSI_Slash, ".": kVK_ANSI_Period, "`": kVK_ANSI_Grave,
     ]
     guard let code = keyMap[keyToken] else { return nil }
     return (UInt32(code), mods, parts.joined(separator: "+"))
@@ -171,6 +174,10 @@ func runUnitTest() -> Never {
     chk(AuthCore.verifyPin("000") == false, "verify_pin_3digits_rejected", "format length enforced")
     chk(AuthCore.verifyPin("00000") == false, "verify_pin_5digits_rejected", "format length enforced")
     chk(AuthCore.verifyPin("abcd") == false, "verify_pin_nondigit_rejected", "format digits enforced")
+    let punctuationHotkey = parseHotkeySpec("ctrl+]")
+    chk(punctuationHotkey?.keyCode == UInt32(kVK_ANSI_RightBracket), "hotkey_punctuation_key_supported", "ctrl+] maps to right bracket")
+    let superHotkey = parseHotkeySpec("super+shift+q")
+    chk(superHotkey?.modifiers == (UInt32(cmdKey) | UInt32(shiftKey)), "hotkey_super_alias_supported", "super+shift+q maps to cmd+shift+q")
 
     let t0 = Date(timeIntervalSince1970: 1000000)
     let tracker = FailureTracker(limit: cfg.failLimit, lockSeconds: cfg.lockSeconds)

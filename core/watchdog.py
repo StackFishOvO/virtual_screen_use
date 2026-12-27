@@ -38,6 +38,24 @@ def _handle_signal(signum: int, frame: Any) -> None:
 def _pid_alive(pid: int | None) -> bool:
     if not pid or pid <= 1:
         return False
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        SYNCHRONIZE = 0x00100000
+        STILL_ACTIVE = 259
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, int(pid))
+        if not handle:
+            return False
+        try:
+            code = wintypes.DWORD(0)
+            if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value == STILL_ACTIVE
+            return False
+        finally:
+            k32.CloseHandle(handle)
     try:
         os.kill(int(pid), 0)
         return True
@@ -50,11 +68,17 @@ def _pid_alive(pid: int | None) -> bool:
 
 
 def _kill_pid(pid: int | None, *, group: bool = False) -> dict[str, Any]:
-    """Send SIGKILL to pid (and optionally its process group). Returns outcome."""
+    """Terminate pid (SIGKILL on POSIX, TerminateProcess/SIGTERM on Windows). Returns outcome."""
     if not pid or pid <= 1 or not _pid_alive(pid):
         return {"pid": pid, "killed": False, "detail": "not_alive"}
     if pid == os.getpid():
         return {"pid": pid, "killed": False, "detail": "self"}
+    if sys.platform == "win32":
+        try:
+            os.kill(int(pid), signal.SIGTERM)
+            return {"pid": pid, "killed": True, "detail": "win32:SIGTERM"}
+        except OSError as exc:
+            return {"pid": pid, "killed": False, "detail": f"win32_kill_failed:{exc}"}
     details: list[str] = []
     if group:
         try:

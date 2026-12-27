@@ -94,7 +94,10 @@ def _install_stop_handlers(stop_event: threading.Event) -> dict[int, Any]:
         _ = (signum, frame)
         stop_event.set()
 
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    sigs = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, "SIGBREAK"):
+        sigs.append(signal.SIGBREAK)
+    for sig in sigs:
         try:
             previous[sig] = signal.signal(sig, _handler)
         except (ValueError, OSError):

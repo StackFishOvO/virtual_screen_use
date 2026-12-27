@@ -3,7 +3,9 @@
 - macOS OCR backend: OpenCV + RapidOCR ONNX (PP-OCRv4 det/rec + cls)
   with models fetched from HF Mirror (https://hf-mirror.com/SWHL/RapidOCR).
   Does NOT use Tesseract or Apple Vision on macOS.
-- Default cross-platform baseline (Linux/Windows): Tesseract 5.x CLI (`chi_sim+eng`).
+- Windows OCR backend: built-in Windows.Media.Ocr (WinRT) via Windows
+  PowerShell, with the local Tesseract CLI as a fallback.
+- Linux baseline: Tesseract 5.x CLI (`chi_sim+eng`).
 - Missing OCR runtime/models return status="unsupported" / "blocked" cleanly.
 """
 
@@ -12,14 +14,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 APPLE_OCR_DIR = REPO_ROOT / "platform" / "apple" / "ocr"
+WINDOWS_OCR_SCRIPT = REPO_ROOT / "platform" / "windows" / "ocr_win.ps1"
 
 
 @dataclass
@@ -196,6 +201,111 @@ def _run_rapidocr(image_path: Path) -> OCRResult:
         )
 
 
+def _normalize_cjk_spacing(text: str) -> str:
+    """Windows.Media.Ocr inserts spaces between CJK characters; collapse those."""
+    return re.sub(r"(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])", "", text)
+
+
+def _run_windows_ocr(image_path: Path) -> OCRResult:
+    """Run the built-in Windows.Media.Ocr engine through Windows PowerShell."""
+    ps = shutil.which("powershell.exe") or shutil.which("powershell")
+    if not WINDOWS_OCR_SCRIPT.is_file():
+        return OCRResult(
+            ok=False,
+            status="unsupported",
+            engine="windows_media_ocr",
+            text="",
+            confidence=0.0,
+            lines=[],
+            error=f"Windows OCR helper missing: {WINDOWS_OCR_SCRIPT}",
+        )
+    if not ps:
+        return OCRResult(
+            ok=False,
+            status="unsupported",
+            engine="windows_media_ocr",
+            text="",
+            confidence=0.0,
+            lines=[],
+            error="Windows PowerShell not found",
+        )
+    started = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            [
+                ps,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(WINDOWS_OCR_SCRIPT),
+                "-Path",
+                str(image_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            status = "unsupported" if "No Windows OCR recognizer" in detail else "error"
+            return OCRResult(
+                ok=False,
+                status=status,
+                engine="windows_media_ocr",
+                text="",
+                confidence=0.0,
+                lines=[],
+                elapsed_ms=round(elapsed_ms, 2),
+                error=detail or f"exit={proc.returncode}",
+            )
+        raw = proc.stdout.lstrip("\ufeff").strip()
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            return OCRResult(
+                ok=False,
+                status="error",
+                engine="windows_media_ocr",
+                text="",
+                confidence=0.0,
+                lines=[],
+                elapsed_ms=round(elapsed_ms, 2),
+                error=f"invalid JSON from Windows OCR: {exc}",
+            )
+        lines = []
+        for item in payload.get("lines", []):
+            if isinstance(item, dict):
+                normalized = dict(item)
+                normalized["text"] = _normalize_cjk_spacing(str(item.get("text", "")))
+                lines.append(normalized)
+            else:
+                lines.append(item)
+        return OCRResult(
+            ok=True,
+            status="ok",
+            engine=str(payload.get("engine", "windows_media_ocr")),
+            text=_normalize_cjk_spacing(str(payload.get("text", ""))),
+            confidence=float(payload.get("confidence", 0.85)),
+            lines=lines,
+            elapsed_ms=round(elapsed_ms, 2),
+        )
+    except Exception as exc:
+        return OCRResult(
+            ok=False,
+            status="error",
+            engine="windows_media_ocr",
+            text="",
+            confidence=0.0,
+            lines=[],
+            error=str(exc),
+        )
+
+
 def _run_tesseract(image_path: Path) -> OCRResult:
     exe = shutil.which("tesseract")
     if not exe:
@@ -272,6 +382,13 @@ def run_ocr(image: bytes | str | Path) -> OCRResult:
             )
         if sys.platform == "darwin":
             return _run_rapidocr(image_path)
+        if sys.platform == "win32":
+            result = _run_windows_ocr(image_path)
+            if result.ok or result.status != "unsupported":
+                return result
+            if shutil.which("tesseract"):
+                return _run_tesseract(image_path)
+            return result
         return _run_tesseract(image_path)
     finally:
         if cleanup is not None:

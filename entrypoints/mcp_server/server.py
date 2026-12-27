@@ -12,13 +12,14 @@ import json
 import sys
 from typing import Any
 
+from core.config import DEFAULT_SOCKET_PATH, DEFAULT_TOKEN_DIR
 from core.ipc_server import send_ipc_request
 
-# 14 MCP tools (with explicit read/write side-effect labels)
+# Common MCP tools available on every platform (same names, same parameters).
 MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "screen_screenshot",
-        "description": "[只读] Capture current virtual screen PNG (base64).",
+        "description": "[只读] Capture the current target display PNG (base64); macOS virtual display, Windows primary fallback.",
         "inputSchema": {"type": "object", "properties": {"out": {"type": "string"}, "virtual": {"type": "boolean"}}},
         "_method": "screen.screenshot",
     },
@@ -88,7 +89,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "key_type_text",
-        "description": "[写] Type mixed Chinese/English text (Chinese routed via Wubi).",
+        "description": "[写] Type mixed Chinese/English text. ime='auto' uses Wubi when available and otherwise falls back to Unicode.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -155,6 +156,30 @@ MCP_TOOLS: list[dict[str, Any]] = [
         },
         "_method": "system.wait",
     },
+    {
+        "name": "system_status",
+        "description": "[只读] Return platform, capability, display/input/IME and kernel status.",
+        "inputSchema": {"type": "object", "properties": {}},
+        "_method": "system.status",
+    },
+    {
+        "name": "display_status",
+        "description": "[只读] Return display target/status (Windows uses primary fallback; macOS uses a virtual display).",
+        "inputSchema": {"type": "object", "properties": {}},
+        "_method": "display.status",
+    },
+    {
+        "name": "input_status",
+        "description": "[只读] Return input interception status for the declared mode.",
+        "inputSchema": {"type": "object", "properties": {}},
+        "_method": "input.status",
+    },
+    {
+        "name": "mouse_position",
+        "description": "[只读] Return the current cursor position.",
+        "inputSchema": {"type": "object", "properties": {}},
+        "_method": "mouse.position",
+    },
 ]
 
 TOOL_METHOD_MAP = {t["name"]: t["_method"] for t in MCP_TOOLS}
@@ -172,8 +197,8 @@ def _public_tools() -> list[dict[str, Any]]:
 
 def handle_rpc(
     req: dict[str, Any],
-    socket_path: str = "/tmp/vinput-agent.sock",
-    token_dir: str = "/tmp/vinput-agent-tokens",
+    socket_path: str = DEFAULT_SOCKET_PATH,
+    token_dir: str = DEFAULT_TOKEN_DIR,
 ) -> dict[str, Any] | None:
     req_id = req.get("id")
     method = req.get("method", "")
@@ -188,7 +213,7 @@ def handle_rpc(
             "id": req_id,
             "result": {
                 "protocolVersion": "2024-11-05",
-                "serverInfo": {"name": "vinput-agent", "version": "0.1.0"},
+                "serverInfo": {"name": "vinput-agent", "version": "0.2.0"},
                 "capabilities": {"tools": {}, "resources": {}},
             },
         }
@@ -267,7 +292,15 @@ def handle_rpc(
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"method not found: {method}"}}
 
 
-def serve_stdio(socket_path: str = "/tmp/vinput-agent.sock", token_dir: str = "/tmp/vinput-agent-tokens") -> None:
+def serve_stdio(socket_path: str = DEFAULT_SOCKET_PATH, token_dir: str = DEFAULT_TOKEN_DIR) -> None:
+    # JSON-RPC over stdio is UTF-8 regardless of the Windows console code page.
+    for stream, kwargs in ((sys.stdin, {"encoding": "utf-8"}), (sys.stdout, {"encoding": "utf-8"})):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(**kwargs)
+            except (ValueError, OSError):
+                pass
     for line in sys.stdin:
         text = line.strip()
         if not text:
@@ -285,8 +318,8 @@ def serve_stdio(socket_path: str = "/tmp/vinput-agent.sock", token_dir: str = "/
 def serve_sse(
     port: int = 8765,
     host: str = "127.0.0.1",
-    socket_path: str = "/tmp/vinput-agent.sock",
-    token_dir: str = "/tmp/vinput-agent-tokens",
+    socket_path: str = DEFAULT_SOCKET_PATH,
+    token_dir: str = DEFAULT_TOKEN_DIR,
 ) -> None:
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:

@@ -26,6 +26,8 @@ class TestIPCAssembly(unittest.TestCase):
         cfg = AgentConfig(
             socket_path=self.socket_path,
             token_dir=self.token_dir,
+            baseline_path=str(tmp / "baseline.json"),
+            auth_file=str(tmp / "auth.json"),
             dry_run=True,
         )
         self.kernel = AgentKernel(cfg)
@@ -173,9 +175,9 @@ class TestIPCAssembly(unittest.TestCase):
 
         tools = handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, socket_path=self.socket_path, token_dir=self.token_dir)
         tool_names = [t["name"] for t in tools["result"]["tools"]]
-        self.assertEqual(len(tool_names), 14)
-        self.assertIn("screen_screenshot", tool_names)
-        self.assertIn("rag_query", tool_names)
+        self.assertEqual(len(tool_names), 18)
+        for expected in ("screen_screenshot", "rag_query", "system_status", "display_status", "input_status", "mouse_position"):
+            self.assertIn(expected, tool_names)
         self.assertNotIn("security_status", tool_names)
 
         # In dry-run, screenshot must not fake a PNG: MCP surfaces an error with dry_run status.

@@ -127,7 +127,9 @@ class SchedulerAPI:
                     prev_ime = sw.get("previous_source_id")
                 for step in steps:
                     if kind == "chinese" and use_wubi_ime and step.mode == "wubi":
-                        res = self.bridge.inject_type_unicode(step.keys, target_pid=self.target_pid)
+                        # Wubi codes are ASCII keystrokes consumed by the active IME;
+                        # they must NOT be injected as literal characters.
+                        res = self.bridge.inject_type_ascii(step.keys, target_pid=self.target_pid)
                     else:
                         res = self.bridge.inject_type_unicode(step.char, target_pid=self.target_pid)
                     if not res.get("ok"):

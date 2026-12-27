@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vinput-agent"
+version = "0.2.0"
+description = "Desktop automation kernel with virtual/primary display capture, input injection, OCR and MCP interfaces"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+vinput-agent = "entrypoints.cli.main:main"
+vscreen-cli = "vscreen_cli:main"
+
+[tool.setuptools]
+include-package-data = false
+py-modules = ["vscreen_cli"]
+packages = [
+    "behavior",
+    "core",
+    "entrypoints",
+    "entrypoints.cli",
+    "entrypoints.gui",
+    "entrypoints.mcp_server",
+    "macro",
+    "ocr",
+    "platform",
+    "platform.windows",
+    "platform_iface",
+    "rag",
+    "scheduler",
+    "security",
+    "sdk",
+    "sdk.python",
+]
+
+[tool.setuptools.package-data]
+behavior = ["wubi_map.json"]
+"platform.windows" = ["ocr_win.ps1"]

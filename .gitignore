@@ -10,7 +10,13 @@ venv/
 
 # Build artifacts
 /platform/apple/build/
-/installer/dist/
+/dist/
+/build/
+*.whl
+*.tgz
+
+# Project README is intentionally kept local while the project is incomplete
+/README.md
 
 # OCR runtime (venv and downloaded ONNX models)
 /platform/apple/ocr/.venv

@@ -246,7 +246,7 @@ class TestBridgeHelpers(unittest.TestCase):
         b.shutdown()
 
 
-class TestGuiAndInstaller(unittest.TestCase):
+class TestGuiAndPackaging(unittest.TestCase):
     def test_gui_panel_contains_required_areas(self) -> None:
         from entrypoints.gui.panel import PANEL_HTML
 
@@ -275,53 +275,31 @@ class TestGuiAndInstaller(unittest.TestCase):
         ):
             self.assertIn(marker, PANEL_HTML, f"GUI panel missing: {marker}")
 
-    def test_self_delete_script_removes_installer_and_itself(self) -> None:
-        import shutil
-
-        helper_src = REPO_ROOT / "installer" / "common" / "self_delete.sh"
-        self.assertTrue(helper_src.is_file())
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            helper = tmp / "self_delete.sh"
-            shutil.copy2(helper_src, helper)
-            fake_pkg = tmp / "vinput-agent-1.0.0.pkg"
-            fake_pkg.write_bytes(b"fake installer payload")
-            proc = subprocess.run(["bash", str(helper), str(fake_pkg)], capture_output=True, text=True, timeout=15)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertFalse(fake_pkg.exists(), "installer package was not deleted")
-            self.assertFalse(helper.exists(), "self_delete helper did not delete itself")
-
-    def test_installer_scripts_present(self) -> None:
+    def test_packaging_manifests_and_build_scripts_present(self) -> None:
         expected = [
-            "installer/README.md",
-            "installer/common/self_delete.sh",
-            "installer/macos/build_pkg.sh",
-            "installer/macos/install.sh",
-            "installer/macos/scripts/postinstall",
-            "installer/macos/com.vinput.agent.plist",
-            "installer/linux/build_deb.sh",
-            "installer/linux/install.sh",
-            "installer/linux/vinput-agent.service",
-            "installer/windows/build_msi.ps1",
-            "installer/windows/install.ps1",
-            "installer/windows/vinput-agent.wxs",
+            "pyproject.toml",
+            "sdk/node/package.json",
+            "scripts/build.sh",
+            "scripts/build_windows.ps1",
         ]
         for rel in expected:
-            self.assertTrue((REPO_ROOT / rel).is_file(), f"missing installer file: {rel}")
-        # Self-delete semantics are present in each platform's install entry.
-        mac = (REPO_ROOT / "installer/macos/install.sh").read_text(encoding="utf-8")
-        self.assertIn('rm -f -- "${PKG}"', mac)
-        self.assertIn('rm -f -- "${SELF}"', mac)
-        linux = (REPO_ROOT / "installer/linux/install.sh").read_text(encoding="utf-8")
-        self.assertIn('rm -f -- "${DEB}"', linux)
-        self.assertIn('rm -f -- "${SELF}"', linux)
-        win = (REPO_ROOT / "installer/windows/install.ps1").read_text(encoding="utf-8")
-        self.assertIn("Remove-Item -LiteralPath $SelfPath", win)
-        self.assertIn("Remove-Item -LiteralPath $MsiPath", win)
-        # Limitation is documented in README.
-        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("自清除", readme)
-        self.assertIn("复制安装包", readme)
+            self.assertTrue((REPO_ROOT / rel).is_file(), f"missing packaging file: {rel}")
+        self.assertFalse((REPO_ROOT / "installer").exists(), "legacy installer directory should be removed")
+
+        pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn('name = "vinput-agent"', pyproject)
+        self.assertIn("wubi_map.json", pyproject)
+        self.assertIn("ocr_win.ps1", pyproject)
+        self.assertIn("entrypoints.cli.main:main", pyproject)
+
+        node_pkg = json.loads((REPO_ROOT / "sdk/node/package.json").read_text(encoding="utf-8"))
+        self.assertEqual(node_pkg["name"], "vinput-agent")
+        self.assertEqual(node_pkg["main"], "index.js")
+        self.assertEqual(node_pkg["version"], "0.2.0")
+
+        build_sh = (REPO_ROOT / "scripts/build.sh").read_text(encoding="utf-8")
+        self.assertIn("build_windows.ps1", build_sh)
+        self.assertNotIn("Native Windows adapters are not included", build_sh)
 
 
 class TestPipelineAndWorkers(unittest.TestCase):
@@ -395,7 +373,7 @@ class TestPipelineAndWorkers(unittest.TestCase):
 
 class TestWatchdog(unittest.TestCase):
     def test_evaluate_state_decisions(self) -> None:
-        proc = subprocess.Popen(["sleep", "30"])
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         try:
             now = time.time()
             state = {
@@ -432,9 +410,12 @@ class TestWatchdog(unittest.TestCase):
     def test_force_recover_kills_stuck_processes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            hook = subprocess.Popen(["sleep", "30"])
-            hotkey = subprocess.Popen(["sleep", "30"], start_new_session=True)
-            display = subprocess.Popen(["sleep", "30"])
+            hook = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            hotkey = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                start_new_session=(sys.platform != "win32"),
+            )
+            display = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
             state_path = tmp / "state.json"
             log_path = tmp / "watchdog.log"
             now = time.time()
@@ -474,7 +455,7 @@ class TestWatchdog(unittest.TestCase):
     def test_watchdog_process_recovers_within_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            hook = subprocess.Popen(["sleep", "30"])
+            hook = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
             state_path = tmp / "state.json"
             log_path = tmp / "watchdog.log"
             now = time.time()
@@ -577,7 +558,7 @@ class FakeBridge:
     def capture_frame_png(self, use_virtual=False, out_path=None, with_thumb=False, timeout=30.0):
         return {"ok": False, "status": "permission_required", "error": "test double: capture unavailable"}
 
-    def intercept_start(self, mode, on_event=None, on_exit=None, hotkey_code=51, hotkey_shift=True):
+    def intercept_start(self, mode, on_event=None, on_exit=None, hotkey_code=51, hotkey_shift=True, hotkey_spec=None):
         self.calls.append(("intercept_start", mode, hotkey_code, hotkey_shift))
         self.intercept_active = True
         self.on_event = on_event
@@ -948,18 +929,25 @@ class TestDaemonCLI(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            popen_kwargs: dict[str, Any] = {}
+            if sys.platform == "win32":
+                popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
             proc = subprocess.Popen(
                 [sys.executable, str(REPO_ROOT / "vinput-agent"), "--config", str(cfg_path), "daemon"],
                 cwd=str(REPO_ROOT),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                **popen_kwargs,
             )
             try:
                 assert proc.stdout is not None
-                ready, _, _ = select.select([proc.stdout], [], [], 20.0)
-                self.assertTrue(ready, "daemon did not print readiness line")
-                line = proc.stdout.readline()
+                if sys.platform == "win32":
+                    line = proc.stdout.readline()
+                else:
+                    ready, _, _ = select.select([proc.stdout], [], [], 20.0)
+                    self.assertTrue(ready, "daemon did not print readiness line")
+                    line = proc.stdout.readline()
                 ready_payload = json.loads(line)
                 self.assertTrue(ready_payload["ok"], ready_payload)
                 self.assertEqual(ready_payload["event"], "daemon_ready")
@@ -980,7 +968,10 @@ class TestDaemonCLI(unittest.TestCase):
                 self.assertEqual(shot["status"], "dry_run")
             finally:
                 if proc.poll() is None:
-                    proc.send_signal(signal.SIGTERM)
+                    if sys.platform == "win32":
+                        proc.send_signal(signal.CTRL_BREAK_EVENT)
+                    else:
+                        proc.send_signal(signal.SIGTERM)
                 try:
                     out_rest, err = proc.communicate(timeout=15)
                 except subprocess.TimeoutExpired:
