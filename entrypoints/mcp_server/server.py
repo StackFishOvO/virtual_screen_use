@@ -36,6 +36,57 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "_method": "screen.keyframes",
     },
     {
+        "name": "screen_stream_status",
+        "description": "[只读] Return direct video-stream status (DXGI shared-output capture, buffer, fps, keyframe/OCR and event counters).",
+        "inputSchema": {"type": "object", "properties": {}},
+        "_method": "screen.stream_status",
+    },
+    {
+        "name": "screen_stream_frame",
+        "description": "[只读] Return the latest direct-capture preview frame as base64 JPEG (buffer frame).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"include_image": {"type": "boolean", "default": True}},
+        },
+        "_method": "screen.stream_frame",
+    },
+    {
+        "name": "screen_stream_keyframes",
+        "description": "[只读] Return recent video-stream keyframe metadata (reason, diff, OCR text, confidence) from the buffer.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "default": 20},
+                "include_image": {"type": "boolean", "default": False},
+            },
+        },
+        "_method": "screen.stream_keyframes",
+    },
+    {
+        "name": "screen_stream_events",
+        "description": "[只读] Return recent video-stream events: foreground-window changes, keyframes, and observed mouse/keyboard input.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "default": 200},
+                "since_ms": {"type": "integer"},
+            },
+        },
+        "_method": "screen.stream_events",
+    },
+    {
+        "name": "screen_stream_activity",
+        "description": "[只读] Return a timestamped summary of what the user did while the direct video stream was capturing (window changes, visual changes/OCR, input events).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "default": 200},
+                "since_ms": {"type": "integer"},
+            },
+        },
+        "_method": "screen.stream_activity",
+    },
+    {
         "name": "rag_query",
         "description": "[只读] Query indexed keyframes by OCR text.",
         "inputSchema": {
@@ -54,6 +105,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "x": {"type": "integer"},
                 "y": {"type": "integer"},
                 "style": {"type": "string", "enum": ["bezier", "linear"], "default": "bezier"},
+                "motion_mode": {"type": "string", "enum": ["human", "instant"], "description": "Override configured mouse.motion_mode; instant skips animated frames."},
+                "steps": {"type": "integer", "minimum": 2, "description": "Override the number of path frames."},
             },
             "required": ["x", "y"],
         },
@@ -61,13 +114,15 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "mouse_click",
-        "description": "[写] Click mouse button at (x, y).",
+        "description": "[写] Move smoothly to (x, y) and click the mouse button.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "x": {"type": "integer"},
                 "y": {"type": "integer"},
                 "button": {"type": "string", "enum": ["left", "right"], "default": "left"},
+                "motion_mode": {"type": "string", "enum": ["human", "instant"], "description": "Override configured mouse.motion_mode; instant skips the approach path."},
+                "steps": {"type": "integer", "minimum": 2, "description": "Override the number of approach frames."},
             },
         },
         "_method": "mouse.click",
@@ -82,10 +137,24 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "from_y": {"type": "integer"},
                 "to_x": {"type": "integer"},
                 "to_y": {"type": "integer"},
+                "motion_mode": {"type": "string", "enum": ["human", "instant"], "description": "Override configured mouse.motion_mode; instant skips animated frames."},
+                "steps": {"type": "integer", "minimum": 2, "description": "Override the number of drag frames."},
             },
             "required": ["from_x", "from_y", "to_x", "to_y"],
         },
         "_method": "mouse.drag",
+    },
+    {
+        "name": "mouse_wheel",
+        "description": "[写] Scroll the mouse wheel by delta_y notches (positive = up/away, negative = down) and optional delta_x notches (positive = right).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "delta_y": {"type": "integer", "default": 1},
+                "delta_x": {"type": "integer", "default": 0},
+            },
+        },
+        "_method": "mouse.wheel",
     },
     {
         "name": "key_type_text",

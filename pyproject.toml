@@ -7,7 +7,12 @@ name = "vinput-agent"
 version = "0.2.0"
 description = "Desktop automation kernel with virtual/primary display capture, input injection, OCR and MCP interfaces"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = [
+    "Pillow>=9.0",
+    "dxcam>=0.3.0; sys_platform == 'win32'",
+    "comtypes>=1.1; sys_platform == 'win32'",
+    "numpy>=1.24; sys_platform == 'win32'",
+]
 
 [project.scripts]
 vinput-agent = "entrypoints.cli.main:main"

@@ -19,6 +19,7 @@ MCP_DENY_PATTERNS = [
     "security.*",
     "display.create",
     "display.set_primary",
+    "display.release",
     "recording.mode",
     "rag.register_token",
     "kinematics.import",

@@ -35,6 +35,13 @@ class AgentConfig:
     buffer_width: int = 1280
     buffer_height: int = 720
     kinematics_autosave: bool = True
+    # Mouse motion profile.  "instant" is intended for deterministic tests;
+    # "human" moves the pointer in multiple frames for click/drag too.
+    mouse_motion_mode: str = "human"
+    mouse_speed_px_per_sec: float = 0.0
+    mouse_min_duration_ms: float = 80.0
+    mouse_max_duration_ms: float = 4000.0
+    mouse_steps_per_second: float = 60.0
     intercept_on_start: bool = True
     ocr_engine: str = "auto"
     ocr_confidence_threshold: float = 0.60
@@ -152,6 +159,7 @@ def load_config(path: str | Path | None = None) -> AgentConfig:
     disp = parsed.get("display", {})
     rec = parsed.get("recording", {})
     inp = parsed.get("input", {})
+    mouse = parsed.get("mouse", {})
     ocr = parsed.get("ocr", {})
     kf = parsed.get("keyframe", {})
     mm = parsed.get("micro_model", {})
@@ -178,6 +186,16 @@ def load_config(path: str | Path | None = None) -> AgentConfig:
     cfg.buffer_width = int(rec.get("buffer_width", cfg.buffer_width))
     cfg.buffer_height = int(rec.get("buffer_height", cfg.buffer_height))
     cfg.kinematics_autosave = bool(rec.get("kinematics_autosave", cfg.kinematics_autosave))
+    motion_mode = str(mouse.get("motion_mode", cfg.mouse_motion_mode))
+    if motion_mode in ("human", "instant"):
+        cfg.mouse_motion_mode = motion_mode
+    cfg.mouse_speed_px_per_sec = max(0.0, float(mouse.get("speed_px_per_sec", cfg.mouse_speed_px_per_sec)))
+    cfg.mouse_min_duration_ms = max(0.0, float(mouse.get("min_duration_ms", cfg.mouse_min_duration_ms)))
+    cfg.mouse_max_duration_ms = max(
+        cfg.mouse_min_duration_ms,
+        float(mouse.get("max_duration_ms", cfg.mouse_max_duration_ms)),
+    )
+    cfg.mouse_steps_per_second = max(0.0, float(mouse.get("steps_per_second", cfg.mouse_steps_per_second)))
     cfg.intercept_on_start = bool(inp.get("intercept_on_start", cfg.intercept_on_start))
     cfg.ocr_engine = str(ocr.get("engine", cfg.ocr_engine))
     thr = float(ocr.get("confidence_threshold", cfg.ocr_confidence_threshold))
@@ -241,9 +259,18 @@ def config_to_dict(cfg: AgentConfig) -> dict[str, Any]:
         "recording": {
             "mode": cfg.recording_mode,
             "buffer_frames": cfg.buffer_frames,
+            "buffer_width": cfg.buffer_width,
+            "buffer_height": cfg.buffer_height,
             "kinematics_autosave": cfg.kinematics_autosave,
         },
         "input": {"intercept_on_start": cfg.intercept_on_start},
+        "mouse": {
+            "motion_mode": cfg.mouse_motion_mode,
+            "speed_px_per_sec": cfg.mouse_speed_px_per_sec,
+            "min_duration_ms": cfg.mouse_min_duration_ms,
+            "max_duration_ms": cfg.mouse_max_duration_ms,
+            "steps_per_second": cfg.mouse_steps_per_second,
+        },
         "ocr": {
             "engine": cfg.ocr_engine,
             "languages": list(cfg.ocr_languages),
@@ -253,6 +280,10 @@ def config_to_dict(cfg: AgentConfig) -> dict[str, Any]:
             "sample_rate_hz": cfg.sample_rate_hz,
             "frame_diff_threshold": cfg.frame_diff_threshold,
             "max_interval_ms": cfg.max_interval_ms,
+            "vision_mode": cfg.vision_mode,
+            "roi_diff_enabled": cfg.roi_diff_enabled,
+            "stream_fps": cfg.stream_fps,
+            "multimodal_fallback_on_error": cfg.multimodal_fallback_on_error,
         },
         "micro_model": {"enabled": cfg.micro_model_enabled},
         "mcp": {

@@ -14,11 +14,13 @@ sys.path.insert(0, str(REPO_ROOT))
 from behavior import (
     KinematicsRecorder,
     WubiEncoder,
+    generate_motion_path,
     generate_mouse_path,
     register_wubi_override,
     segment_text,
 )
 from behavior.kinematics import InputSample
+from core.config import AgentConfig, config_to_dict, load_config, save_config
 from macro import MacroStep, expand_macro, list_macros, register_macro
 from ocr import KeyframeExtractor, edit_distance_ratio, run_ocr
 from platform_iface.bridge import PlatformBridge
@@ -58,6 +60,72 @@ class TestBehavior(unittest.TestCase):
         self.assertEqual(path[-1][0], 500)
         self.assertEqual(path[-1][1], 300)
         self.assertTrue(all(isinstance(p[2], float) for p in path))
+
+    def test_motion_path_duration_and_modes(self) -> None:
+        path = generate_motion_path(
+            (10, 20),
+            (110, 20),
+            steps=11,
+            motion_mode="human",
+            speed_px_per_sec=1000,
+            min_duration_ms=80,
+            max_duration_ms=4000,
+            seed=3,
+        )
+        self.assertEqual(len(path), 11)
+        self.assertEqual(path[0][2], 0.0)
+        self.assertEqual(path[-1][:2], (110, 20))
+        self.assertAlmostEqual(sum(point[2] for point in path), 100.0, delta=0.2)
+
+        linear = generate_motion_path(
+            (0, 0),
+            (100, 100),
+            style="linear",
+            steps=9,
+            motion_mode="human",
+            speed_px_per_sec=500,
+            seed=1,
+        )
+        self.assertEqual(linear[-1][:2], (100, 100))
+        self.assertAlmostEqual(sum(point[2] for point in linear), 282.84, delta=0.5)
+
+        instant = generate_motion_path((0, 0), (500, 400), motion_mode="instant")
+        self.assertEqual(instant, [(0, 0, 0.0), (500, 400, 0.0)])
+        self.assertEqual(generate_motion_path((5, 5), (5, 5), motion_mode="human"), [(5, 5, 0.0)])
+        with self.assertRaises(ValueError):
+            generate_motion_path((0, 0), (1, 1), motion_mode="warp")
+
+    def test_motion_path_steps_per_second(self) -> None:
+        path = generate_motion_path(
+            (0, 0),
+            (200, 0),
+            motion_mode="human",
+            speed_px_per_sec=1000,
+            steps_per_second=60,
+            seed=2,
+        )
+        # 200ms at 60Hz -> 12 intervals + starting point, clamped by min/max only.
+        self.assertEqual(len(path), 13)
+        self.assertAlmostEqual(sum(point[2] for point in path), 200.0, delta=0.2)
+        self.assertEqual(path[-1][:2], (200, 0))
+
+    def test_mouse_motion_config_roundtrip(self) -> None:
+        cfg = AgentConfig(
+            mouse_motion_mode="instant",
+            mouse_speed_px_per_sec=900.0,
+            mouse_min_duration_ms=50.0,
+            mouse_max_duration_ms=2500.0,
+            mouse_steps_per_second=120.0,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            path = save_config(cfg, Path(td) / "config.yaml")
+            loaded = load_config(path)
+        self.assertEqual(loaded.mouse_motion_mode, "instant")
+        self.assertEqual(loaded.mouse_speed_px_per_sec, 900.0)
+        self.assertEqual(loaded.mouse_min_duration_ms, 50.0)
+        self.assertEqual(loaded.mouse_max_duration_ms, 2500.0)
+        self.assertEqual(loaded.mouse_steps_per_second, 120.0)
+        self.assertEqual(config_to_dict(loaded)["mouse"]["motion_mode"], "instant")
 
     def test_wubi_segmentation_and_override(self) -> None:
         segs = segment_text("你好World测试")

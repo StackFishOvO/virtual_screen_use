@@ -26,6 +26,13 @@ recording:
 input:
   intercept_on_start: true
 
+mouse:
+  motion_mode: "human"        # human | instant (instant for deterministic tests)
+  speed_px_per_sec: 0         # 0 = use recorded kinematics average speed
+  min_duration_ms: 80         # shortest humanized click/drag/move
+  max_duration_ms: 4000       # longest single motion
+  steps_per_second: 60        # 60-120 Hz target for multi-frame movement
+
 ocr:
   engine: "auto"
   languages: ["chi_sim", "eng"]

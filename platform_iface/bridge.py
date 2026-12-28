@@ -149,6 +149,8 @@ class PlatformBridge:
         self._win_input: Any = None
         self._win_ime: Any = None
         self._win_hotkey: Any = None
+        self._win_dxgi_cls: Any = None
+        self._win_window_provider: Any = None
         if self.platform_name == "win32":
             import importlib.util
 
@@ -166,6 +168,8 @@ class PlatformBridge:
                 self._win_input = win_mod.WindowsInputAdapter()
                 self._win_ime = win_mod.WindowsIMEAdapter()
                 self._win_hotkey = win_mod.WindowsHotkeyAdapter()
+                self._win_dxgi_cls = getattr(win_mod, "DxgiCapture", None)
+                self._win_window_provider = getattr(win_mod, "foreground_window_info", None)
 
     # ------------------------------------------------------------------
     # Capability probing
@@ -188,6 +192,8 @@ class PlatformBridge:
                     "mode": display_status.get("mode", "unknown"),
                     "is_virtual": bool(display_status.get("is_virtual", False)),
                     "ready": bool(display_status.get("ready", False)),
+                    "vdd_pipe_available": bool(display_status.get("vdd_pipe_available", False)),
+                    "vdd_detected": bool(display_status.get("vdd_detected", False)),
                     "note": display_status.get("note", ""),
                 },
                 "input": {
@@ -342,17 +348,7 @@ class PlatformBridge:
 
     def display_restore_primary(self) -> dict[str, Any]:
         if self._win_display is not None:
-            # The Windows backend targets the primary display rather than changing
-            # the system's primary display, so restoring is an honest no-op.
-            st = self._win_display.status()
-            return {
-                "ok": True,
-                "status": "ok",
-                "is_primary": False,
-                "baseline_restored": True,
-                "mode": st.get("mode", "unknown"),
-                "note": "primary fallback: no display topology was changed",
-            }
+            return self._win_display.restore_primary()
         if not self._display_alive():
             return {"ok": True, "status": "not_running", "is_primary": False, "baseline_restored": True}
         return self._display_request({"cmd": "restore_primary"}, timeout=20.0)
@@ -391,6 +387,11 @@ class PlatformBridge:
         self.intercept_stop()
         self.hotkey_stop()
         with self._display_lock:
+            if self._win_display is not None:
+                try:
+                    self._win_display.destroy()
+                except Exception:
+                    pass
             if self._display_alive():
                 try:
                     self._display_request({"cmd": "quit"}, timeout=8.0)
@@ -450,6 +451,22 @@ class PlatformBridge:
             except OSError:
                 pass
         return res
+
+    def create_video_capture(self) -> Any:
+        """Return a direct video-capture backend (DXGI on Windows), or None."""
+        if self.platform_name != "win32" or self._win_dxgi_cls is None:
+            return None
+        return self._win_dxgi_cls()
+
+    def foreground_window_info(self) -> dict[str, Any]:
+        """Return foreground title/process context without reading input content."""
+        if self.platform_name == "win32" and self._win_window_provider is not None:
+            return self._win_window_provider()
+        return {
+            "ok": False,
+            "status": "unsupported",
+            "error": f"foreground window context not implemented on {self.platform_name}",
+        }
 
     # ------------------------------------------------------------------
     # Input injection
@@ -557,6 +574,31 @@ class PlatformBridge:
             cmd.extend(["--target-pid", str(int(target_pid))])
         if not restore_cursor:
             cmd.append("--no-restore")
+        return _run_json(cmd)
+
+    def inject_wheel(
+        self,
+        delta_y: int = 1,
+        delta_x: int = 0,
+        target_pid: int | None = None,
+    ) -> dict[str, Any]:
+        """Inject wheel notches (positive y = up/away, positive x = right)."""
+        dy, dx = int(delta_y), int(delta_x)
+        if dy == 0 and dx == 0:
+            return {"ok": False, "status": "error", "error": "delta_y and delta_x cannot both be zero"}
+        if self._win_input is not None:
+            blocked = self._win_input.check_target_pid(target_pid)
+            if blocked:
+                return blocked
+            return self._win_input.mouse_wheel(dy, dx)
+        binary, err = self._input_bin_or_error()
+        if err:
+            return err
+        cmd = [str(binary), "--wheel", str(dy)]
+        if dx:
+            cmd.extend(["--wheel-x", str(dx)])
+        if target_pid is not None:
+            cmd.extend(["--target-pid", str(int(target_pid))])
         return _run_json(cmd)
 
     def inject_type_unicode(self, text: str, target_pid: int | None = None) -> dict[str, Any]:

@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -538,11 +539,20 @@ class FakeBridge:
 
     def display_create(self, width=1920, height=1080, refresh=60, name="VirtualScreen"):
         self.calls.append(("display_create", width, height))
-        return {"ok": True, "status": "ok", "display_id": 77, "width": width, "height": height, "is_primary": False}
+        return {
+            "ok": True,
+            "status": "ok",
+            "display_id": 77,
+            "width": width,
+            "height": height,
+            "is_primary": False,
+            "mode": "mirror",
+            "is_virtual": True,
+        }
 
     def display_set_primary(self, display_id=None):
         self.calls.append(("display_set_primary", display_id))
-        return {"ok": True, "status": "ok", "display_id": display_id, "is_primary": True}
+        return {"ok": False, "status": "forbidden", "display_id": display_id, "is_primary": False}
 
     def display_restore_primary(self):
         self.calls.append(("display_restore_primary",))
@@ -550,10 +560,43 @@ class FakeBridge:
         return {"ok": True, "status": "ok", "is_primary": False, "baseline_restored": True}
 
     def display_status(self):
-        return {"ok": True, "status": "ok", "virtual_display_active": True, "virtual_display_id": 77, "is_primary": True, "active_displays": []}
+        return {
+            "ok": True,
+            "status": "ok",
+            "virtual_display_active": True,
+            "virtual_display_id": 77,
+            "is_primary": False,
+            "is_virtual": True,
+            "mode": "mirror",
+            "resolution": "1920x1080",
+            "active_displays": [],
+        }
+
+    def display_release(self):
+        self.calls.append(("display_release",))
+        return {
+            "ok": True,
+            "status": "ok",
+            "released": True,
+            "baseline_restored": True,
+            "vdd_removed": True,
+        }
 
     def display_daemon_pid(self):
         return 99999
+
+    def create_video_capture(self):
+        return None
+
+    def foreground_window_info(self):
+        return {
+            "ok": True,
+            "title": "Fake Window",
+            "process": "fake.exe",
+            "pid": 1,
+            "hwnd": 1,
+            "process_path": "C:\\fake.exe",
+        }
 
     def capture_frame_png(self, use_virtual=False, out_path=None, with_thumb=False, timeout=30.0):
         return {"ok": False, "status": "permission_required", "error": "test double: capture unavailable"}
@@ -653,6 +696,70 @@ class FakeBridge:
         self.hotkey_active = False
 
 
+class FakeVideoCapture:
+    def __init__(self) -> None:
+        self.running = False
+        self.frames = 0
+
+    def available(self):
+        return {"ok": True, "status": "available", "backend": "dxgi_duplication"}
+
+    def start(self, fps=15):
+        self.running = True
+        return True, None
+
+    def grab(self):
+        if not self.running:
+            return {"ok": False, "status": "not_started", "error": "test capture not started"}
+        from PIL import Image
+
+        self.frames += 1
+        color = (255, 255, 255) if self.frames % 2 else (0, 0, 0)
+        return {
+            "ok": True,
+            "status": "ok",
+            "image": Image.new("RGB", (64, 36), color),
+            "ts_ms": int(time.time() * 1000),
+            "width": 64,
+            "height": 36,
+        }
+
+    def stop(self):
+        self.running = False
+        return {"ok": True, "status": "stopped"}
+
+
+class FakeCloneBridge(FakeBridge):
+    """FakeBridge variant where Windows clone mode detected an existing VDD."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.video_capture = FakeVideoCapture()
+
+    def display_create(self, width=1920, height=1080, refresh=60, name="VirtualScreen"):
+        self.calls.append(("display_create", width, height))
+        return {
+            "ok": True,
+            "status": "ok",
+            "display_id": 77,
+            "width": width,
+            "height": height,
+            "is_primary": False,
+            "mode": "mirror",
+            "is_virtual": True,
+            "clone_mode": True,
+            "note": "detected existing VDD clone/full-mirror output",
+        }
+
+    def display_status(self):
+        result = super().display_status()
+        result.update({"clone_mode": True, "ready": True, "status": "ok"})
+        return result
+
+    def create_video_capture(self):
+        return self.video_capture
+
+
 class TestLiveOrchestrationWithFakeBridge(unittest.TestCase):
     """Validates live-path kernel orchestration using a recording test double (no real hardware)."""
 
@@ -694,7 +801,13 @@ class TestLiveOrchestrationWithFakeBridge(unittest.TestCase):
         self.assertEqual(statuses[7], "ok")
         self.assertEqual(statuses[8], "ok")
         self.assertTrue(self.kernel.virtual_display_ready)
-        self.assertTrue(self.kernel.virtual_is_primary)
+        self.assertFalse(self.kernel.virtual_is_primary)
+        self.assertTrue(self.kernel.display_is_virtual)
+        self.assertEqual(self.kernel.display_mode, "mirror")
+        self.assertNotIn(
+            ("display_set_primary", 77),
+            self.bridge.calls,
+        )
         self.assertTrue(self.kernel.intercept_active)
         self.assertTrue(self.kernel.hotkey_registered)
         self.assertTrue((self.tmp / "auth.json").is_file())
@@ -758,6 +871,42 @@ class TestLiveOrchestrationWithFakeBridge(unittest.TestCase):
         self.assertTrue(stop["ok"])
         self.assertGreaterEqual(self.bridge.shutdown_count, 1)
         self.assertEqual(self.kernel.state, "stopped")
+
+    def test_mirror_startup_rejects_primary_virtual_display(self) -> None:
+        self.bridge.display_status = lambda: {
+            "ok": True,
+            "status": "ok",
+            "virtual_display_active": True,
+            "virtual_display_id": 77,
+            "is_primary": True,
+            "is_virtual": True,
+            "mode": "mirror",
+            "resolution": "1920x1080",
+            "active_displays": [],
+        }
+        res = self.kernel.start(pin="0000")
+        self.assertFalse(res["ok"], res)
+        self.assertEqual(res["status"], "startup_failed")
+        self.assertEqual(res["failed_step"], 4)
+        step4 = next(s for s in res["steps"] if s["step"] == 4)
+        self.assertEqual(step4["name"], "display.verify_mirror")
+        self.assertFalse(step4["ok"])
+        self.assertIn("virtual display", step4["error"])
+        self.assertIn("secondary", step4["error"])
+        self.assertNotIn(("display_set_primary", 77), self.bridge.calls)
+
+    def test_mirror_virtual_display_can_be_released(self) -> None:
+        res = self.kernel.start(pin="0000")
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(self.kernel.virtual_display_ready)
+        released = self.kernel.dispatch("display.release", {}, role="gui")
+        self.assertTrue(released["ok"], released)
+        self.assertTrue(released["released"])
+        self.assertIn(("display_release",), self.bridge.calls)
+        self.assertFalse(self.kernel.virtual_display_ready)
+        self.assertFalse(self.kernel.virtual_is_primary)
+        self.assertFalse(self.kernel.display_is_virtual)
+        self.assertEqual(self.kernel.display_mode, "primary_fallback")
 
     def test_config_update_recording_and_password_change(self) -> None:
         res = self.kernel.start(pin="0000")
@@ -847,6 +996,63 @@ class TestLiveOrchestrationWithFakeBridge(unittest.TestCase):
             self.kernel.dispatch(
                 "security.change_password", {"old_password": "4321", "new_password": "12"}, role="gui"
             )
+
+    def test_mouse_click_drag_are_smooth_and_instant_skips_approach(self) -> None:
+        res = self.kernel.start(pin="0000")
+        self.assertTrue(res["ok"], res)
+        self.kernel.cursor = (10, 10)
+        self.bridge.calls.clear()
+
+        click = self.kernel.dispatch("mouse.click", {"x": 200, "y": 100, "button": "left"}, role="gui")
+        self.assertTrue(click["ok"], click)
+        self.assertEqual(click["motion_mode"], "human")
+        self.assertGreater(click["path_len"], 1)
+        self.assertIn(("move_path", click["path_len"], False), self.bridge.calls)
+        self.assertIn(("click", 200, 100, "left"), self.bridge.calls)
+        self.assertEqual(self.kernel.cursor, (200, 100))
+
+        self.bridge.calls.clear()
+        drag = self.kernel.dispatch(
+            "mouse.drag",
+            {"from_x": 300, "from_y": 200, "to_x": 500, "to_y": 350},
+            role="gui",
+        )
+        self.assertTrue(drag["ok"], drag)
+        self.assertEqual(drag["motion_mode"], "human")
+        self.assertGreater(drag["approach_len"], 1)
+        self.assertGreater(drag["path_len"], 1)
+        self.assertIn(("move_path", drag["approach_len"], False), self.bridge.calls)
+        self.assertIn(("move_path", drag["path_len"], True), self.bridge.calls)
+        self.assertEqual(self.kernel.cursor, (500, 350))
+
+        self.bridge.calls.clear()
+        instant_click = self.kernel.dispatch(
+            "mouse.click",
+            {"x": 700, "y": 600, "button": "right", "motion_mode": "instant"},
+            role="gui",
+        )
+        self.assertTrue(instant_click["ok"], instant_click)
+        self.assertEqual(instant_click["path_len"], 0)
+        self.assertNotIn("move_path", [call[0] for call in self.bridge.calls])
+        self.assertIn(("click", 700, 600, "right"), self.bridge.calls)
+        self.assertEqual(self.kernel.cursor, (700, 600))
+
+        instant_drag = self.kernel.dispatch(
+            "mouse.drag",
+            {
+                "from_x": 20,
+                "from_y": 30,
+                "to_x": 60,
+                "to_y": 70,
+                "motion_mode": "instant",
+            },
+            role="gui",
+        )
+        self.assertTrue(instant_drag["ok"], instant_drag)
+        self.assertEqual(instant_drag["path_len"], 2)
+        self.assertEqual(instant_drag["approach_len"], 0)
+        self.assertIn(("move_path", 2, True), self.bridge.calls)
+        self.assertEqual(self.kernel.cursor, (60, 70))
 
     def test_ascii_typing_while_wubi_active_restores_english_then_wubi(self) -> None:
         res = self.kernel.start(pin="0000")
@@ -980,6 +1186,80 @@ class TestDaemonCLI(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, err)
             events = [json.loads(l) for l in out_rest.splitlines() if l.strip()]
             self.assertTrue(any(e.get("event") == "daemon_stopped" and e.get("ok") for e in events), out_rest)
+
+
+class TestCloneStreamOrchestration(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.baseline = self.tmp / "baseline.json"
+        _write_baseline_with_changes(self.baseline, 0)
+        self.cfg = AgentConfig(
+            socket_path=str(self.tmp / "vinput.sock"),
+            token_dir=str(self.tmp / "tokens"),
+            baseline_path=str(self.baseline),
+            dry_run=False,
+            watchdog_enabled=False,
+            sample_rate_hz=2,
+            stream_fps=20,
+            exit_hotkey="Shift+Delete",
+        )
+        self.bridge = FakeCloneBridge()
+        self.kernel = AgentKernel(self.cfg, bridge=self.bridge)
+
+    def tearDown(self) -> None:
+        try:
+            self.kernel.stop()
+        except Exception:
+            pass
+        self._tmp.cleanup()
+
+    def test_clone_mode_starts_and_releases_stream(self) -> None:
+        with patch("core.kernel.run_ocr", return_value={"ok": True, "text": "测试OCR", "confidence": 0.9}):
+            result = self.kernel.start(pin="0000")
+            self.assertTrue(result["ok"], result)
+            self.assertTrue(self.kernel.display_clone_mode)
+            self.assertFalse(self.kernel.virtual_is_primary)
+            self.assertTrue(self.bridge.video_capture.running)
+            self.assertTrue(
+                _wait_until(lambda: self.kernel.video_stream is not None and self.kernel.video_stream.status()["frames_processed"] >= 3),
+            )
+
+            status = self.kernel.dispatch("screen.stream_status", {}, role="gui")
+            self.assertTrue(status["ok"])
+            self.assertEqual(status["status"], "running")
+            self.assertTrue(status["running"])
+            self.assertGreaterEqual(status["frames_processed"], 3)
+
+            frame = self.kernel.dispatch("screen.stream_frame", {"include_image": False}, role="gui")
+            self.assertTrue(frame["ok"])
+            self.assertFalse(frame["frame"]["is_keyframe"] is None)
+            self.assertIn("window_title", frame["frame"])
+
+            events = self.kernel.dispatch("screen.stream_events", {}, role="gui")
+            self.assertTrue(events["ok"])
+            self.assertTrue(events["events"])
+
+            activity = self.kernel.dispatch("screen.stream_activity", {}, role="gui")
+            self.assertTrue(activity["ok"])
+            self.assertTrue(activity["summary"])
+
+            released = self.kernel.dispatch("display.release", {}, role="gui")
+            self.assertTrue(released["ok"], released)
+            self.assertFalse(self.kernel.display_clone_mode)
+            self.assertIsNone(self.kernel.video_stream)
+            self.assertFalse(self.bridge.video_capture.running)
+            after = self.kernel.dispatch("screen.stream_status", {}, role="gui")
+            self.assertFalse(after["running"])
+
+
+def _wait_until(predicate, timeout=4.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return predicate()
 
 
 if __name__ == "__main__":

@@ -31,7 +31,7 @@ import threading
 import time
 from typing import Any
 
-from behavior import KinematicsRecorder, WubiEncoder, generate_mouse_path
+from behavior import KinematicsRecorder, WubiEncoder, generate_motion_path
 from macro import MacroStep, expand_macro, list_macros, register_macro
 from ocr import KeyframeExtractor, run_ocr
 from platform_iface.bridge import PlatformBridge, REPO_ROOT, parse_hotkey_spec
@@ -49,6 +49,7 @@ from security import (
 from .config import AgentConfig, config_to_dict, save_config
 from .pipeline import KeyframePipeline, KinematicsWorker
 from .session import Role, SessionManager
+from .video_stream import VideoStreamService
 
 # Built-in English keyboard layout, used only as a fallback when restoring the
 # pre-Wubi input source after an explicit IME switch.
@@ -130,6 +131,7 @@ class AgentKernel:
         self.virtual_is_primary: bool = False
         self.display_mode: str = "unknown"
         self.display_is_virtual: bool = False
+        self.display_clone_mode: bool = False
         self.current_ime: str = "english"
         self.ime_restore_source: str | None = None
         self.fingerprint = collect_fingerprint()
@@ -142,6 +144,9 @@ class AgentKernel:
         # Background workers / lifecycle primitives
         self.pipeline: KeyframePipeline | None = None
         self.kinematics_worker: KinematicsWorker | None = None
+        self.video_stream: VideoStreamService | None = None
+        self._video_capture: Any = None
+        self._stream_lock = threading.RLock()
         self._lifecycle_lock = threading.RLock()
         self._exit_lock = threading.RLock()
         self._hb_stop = threading.Event()
@@ -314,20 +319,34 @@ class AgentKernel:
             if not dry and not r3.get("ok"):
                 return self._startup_abort(steps, 3, r3)
 
-            # Step 4: display.set_primary.
-            if r3.get("display_id") is not None:
-                r4 = self.dispatch("display.set_primary", {"display_id": r3["display_id"]}, role="gui")
-            elif dry:
-                r4 = self._dry_run_result("primary display unchanged")
+            # Step 4: verify mirror invariant.  The virtual display must never
+            # be promoted to the Windows primary display.
+            if dry:
+                r4 = self._dry_run_result("mirror mode: primary display unchanged")
             else:
-                r4 = {"ok": False, "status": "error", "error": "display.create returned no display_id"}
+                r4 = self.dispatch("display.status", {}, role="gui")
+                mode = str(r4.get("mode", ""))
+                if (
+                    r4.get("ok")
+                    and mode in ("mirror", "virtual_display")
+                    and bool(r4.get("is_primary", False))
+                ):
+                    r4 = {
+                        "ok": False,
+                        "status": "error",
+                        "error": (
+                            "mirror mode requires the virtual display to remain secondary, "
+                            "but display.status reports is_primary=true"
+                        ),
+                    }
             steps.append(
                 {
                     "step": 4,
-                    "name": "display.set_primary",
+                    "name": "display.verify_mirror",
                     "ok": bool(r4.get("ok")),
-                    "status": r4.get("status", "error"),
+                    "status": r4.get("status") or ("ok" if r4.get("ok") else "error"),
                     "is_primary": bool(r4.get("is_primary")),
+                    "error": r4.get("error"),
                 }
             )
             if not dry and not r4.get("ok"):
@@ -532,6 +551,7 @@ class AgentKernel:
             }
 
     def _stop_background_workers(self) -> None:
+        self._stop_video_stream()
         if self.pipeline is not None:
             try:
                 self.pipeline.stop()
@@ -542,6 +562,68 @@ class AgentKernel:
                 self.kinematics_worker.stop()
             except Exception:
                 pass
+
+    def _start_video_stream(self, fps: int | None = None) -> dict[str, Any]:
+        """Start direct (DXGI) capture and the in-memory activity stream."""
+        with self._stream_lock:
+            if self.config.dry_run:
+                return self._dry_run_result("video stream not started", running=False)
+            if self.video_stream is not None and self.video_stream.running:
+                return {"ok": True, "status": "already_running", **self.video_stream.status()}
+            factory = getattr(self.bridge, "create_video_capture", None)
+            capture = factory() if callable(factory) else None
+            if capture is None:
+                return {"ok": False, "status": "unsupported", "error": "direct video capture is not available on this platform"}
+            if hasattr(capture, "available"):
+                avail = capture.available()
+                if not avail.get("ok"):
+                    return {"ok": False, "status": "unavailable", "error": str(avail.get("error") or "capture unavailable")}
+            fps = max(1, min(60, int(fps or self.config.stream_fps)))
+            ok, err = capture.start(fps)
+            if not ok:
+                return {"ok": False, "status": "error", "error": err or "DXGI capture failed to start"}
+            provider = getattr(self.bridge, "foreground_window_info", None)
+            stream = VideoStreamService(
+                capture.grab,
+                fps=fps,
+                buffer_frames=self.config.buffer_frames,
+                buffer_width=self.config.buffer_width,
+                buffer_height=self.config.buffer_height,
+                frame_diff_threshold=self.config.frame_diff_threshold,
+                max_interval_ms=self.config.max_interval_ms,
+                ocr_fn=run_ocr,
+                rag=self.rag,
+                rag_lock=self._rag_lock,
+                window_provider=provider if callable(provider) else None,
+                capture_desc="dxgi_duplication",
+                log_fn=lambda ev, extra: self._log_event(ev, extra),
+            )
+            self._video_capture = capture
+            self.video_stream = stream
+            started = stream.start()
+            if not started.get("ok"):
+                self._stop_video_stream()
+                return {"ok": False, "status": "error", "error": "video stream did not start"}
+            self._log_event("video_stream.started", {"fps": fps, "backend": "dxgi_duplication"})
+            return {"ok": True, "status": "started", **stream.status()}
+
+    def _stop_video_stream(self) -> dict[str, Any]:
+        with self._stream_lock:
+            stream = self.video_stream
+            capture = self._video_capture
+            self.video_stream = None
+            self._video_capture = None
+            if stream is not None:
+                try:
+                    stream.stop()
+                except Exception:
+                    pass
+            if capture is not None and hasattr(capture, "stop"):
+                try:
+                    capture.stop()
+                except Exception:
+                    pass
+            return {"ok": True, "status": "stopped" if stream is not None else "not_running"}
 
     def _start_pipeline(self) -> tuple[bool, str | None]:
         try:
@@ -560,7 +642,7 @@ class AgentKernel:
             return False, str(exc)
 
     def _capture_for_pipeline(self) -> dict[str, Any]:
-        use_virtual = bool(self.virtual_display_ready and self.virtual_is_primary)
+        use_virtual = bool(self.virtual_display_ready and self.display_is_virtual)
         return self.bridge.capture_frame_png(use_virtual=use_virtual, with_thumb=True)
 
     def _start_kinematics_worker(self) -> tuple[bool, str | None]:
@@ -823,6 +905,12 @@ class AgentKernel:
                 compact[key] = ev[key]
         self.last_intercept_event = compact
         self.intercept_recent.append(compact)
+        stream = self.video_stream
+        if stream is not None and kind in ("mouse_click", "mouse_wheel", "key_down", "key_up"):
+            try:
+                stream.add_input_event(compact)
+            except Exception:
+                pass
         if self.kinematics_worker is not None and self.recording_enabled:
             self.kinematics_worker.submit(ev)
 
@@ -959,6 +1047,37 @@ class AgentKernel:
         win.append(now)
         return None
 
+    def _resolve_mouse_motion_mode(self, params: dict[str, Any]) -> str:
+        mode = str(params.get("motion_mode", self.config.mouse_motion_mode) or "human")
+        if mode not in ("human", "instant"):
+            raise ValueError(f"unsupported mouse motion_mode: {mode}")
+        return mode
+
+    def _build_mouse_path(
+        self,
+        start: tuple[int, int],
+        end: tuple[int, int],
+        kin: Any,
+        *,
+        params: dict[str, Any],
+        style: str = "bezier",
+        motion_mode: str = "human",
+    ) -> list[tuple[int, int, float]]:
+        raw_steps = params.get("steps")
+        step_count = int(raw_steps) if raw_steps is not None else None
+        return generate_motion_path(
+            start,
+            end,
+            kin,
+            style=style,
+            steps=step_count,
+            motion_mode=motion_mode,
+            speed_px_per_sec=self.config.mouse_speed_px_per_sec,
+            min_duration_ms=self.config.mouse_min_duration_ms,
+            max_duration_ms=self.config.mouse_max_duration_ms,
+            steps_per_second=self.config.mouse_steps_per_second,
+        )
+
     def dispatch(self, method: str, params: dict[str, Any], role: Role = "gui") -> Any:
         self._log_cmd(role, method, params)
         limited = self._check_rate_limit(role)
@@ -983,6 +1102,7 @@ class AgentKernel:
                 if is_virtual is None:
                     is_virtual = getattr(self.bridge, "platform_name", "") != "win32"
                 self.display_is_virtual = bool(is_virtual)
+                self.display_clone_mode = bool(res.get("clone_mode", False))
                 self.display_mode = str(
                     res.get("mode") or ("virtual" if self.display_is_virtual else "primary_fallback")
                 )
@@ -990,6 +1110,8 @@ class AgentKernel:
                 res.setdefault("width", w)
                 res.setdefault("height", h)
                 self._log_event("display.created", {"display_id": self.virtual_display_id, "width": w, "height": h})
+                if self.display_clone_mode:
+                    res["video_stream"] = self._start_video_stream()
             return res
 
         if method == "display.set_primary":
@@ -1005,24 +1127,53 @@ class AgentKernel:
                 self._log_event("display.set_primary", {"display_id": int(did)})
             return res
 
+        if method == "display.release":
+            if dry:
+                return self._dry_run_result("virtual display not released", released=False)
+            res = self.bridge.display_release()
+            if res.get("ok"):
+                self._stop_video_stream()
+                self.virtual_display_ready = False
+                self.virtual_display_id = None
+                self.virtual_is_primary = False
+                self.display_is_virtual = False
+                self.display_clone_mode = False
+                self.display_mode = "primary_fallback"
+                self._log_event(
+                    "display.released",
+                    {
+                        "released": bool(res.get("released", True)),
+                        "vdd_removed": bool(res.get("vdd_removed", False)),
+                    },
+                )
+            return res
+
         if method == "display.status":
             resolution = f"{self.config.virtual_width}x{self.config.virtual_height}"
             if not dry and self.bridge.display_daemon_pid() is not None:
                 st = self.bridge.display_status()
                 if st.get("ok"):
+                    self.virtual_display_ready = bool(
+                        st.get("ready", st.get("virtual_display_active", self.virtual_display_ready))
+                    )
+                    self.virtual_display_id = st.get(
+                        "virtual_display_id", st.get("display_id", self.virtual_display_id)
+                    )
                     self.virtual_is_primary = bool(st.get("is_primary", False))
                     self.display_mode = str(st.get("mode", self.display_mode))
                     self.display_is_virtual = bool(st.get("is_virtual", self.display_is_virtual))
+                    self.display_clone_mode = bool(st.get("clone_mode", self.display_clone_mode))
                     return {
                         "ok": True,
-                        "ready": bool(self.virtual_display_ready and st.get("virtual_display_active", st.get("ready", False))),
+                        "ready": self.virtual_display_ready,
                         "is_primary": self.virtual_is_primary,
                         "resolution": st.get("resolution", resolution),
-                        "display_id": st.get("virtual_display_id", st.get("display_id")),
+                        "display_id": self.virtual_display_id,
                         "active_displays": st.get("active_displays", []),
                         "platform_status": st.get("status", "unknown"),
                         "mode": st.get("mode", "virtual"),
-                        "is_virtual": bool(st.get("is_virtual", True)),
+                        "is_virtual": self.display_is_virtual,
+                        "clone_mode": self.display_clone_mode,
                         "dry_run": False,
                     }
             caps = self.bridge.probe_capabilities().get("display", {})
@@ -1117,16 +1268,28 @@ class AgentKernel:
             x = int(params["x"])
             y = int(params["y"])
             style = str(params.get("style", "bezier"))
+            motion_mode = self._resolve_mouse_motion_mode(params)
             if style not in ("bezier", "linear"):
                 raise ValueError(f"unsupported mouse style: {style}")
             with self._recorder_lock:
                 kin = self.recorder.get_kinematics()
-            if style == "bezier":
-                path = generate_mouse_path(self.cursor, (x, y), kin, steps=int(params.get("steps", 40)))
-            else:
-                path = [(x, y, 20.0)]
+            path = self._build_mouse_path(
+                self.cursor,
+                (x, y),
+                kin,
+                params=params,
+                style=style,
+                motion_mode=motion_mode,
+            )
             duration_ms = round(sum(p[2] for p in path), 2)
-            base = {"path_len": len(path), "duration_ms": duration_ms, "style": style, "x": x, "y": y}
+            base = {
+                "path_len": len(path),
+                "duration_ms": duration_ms,
+                "style": style,
+                "motion_mode": motion_mode,
+                "x": x,
+                "y": y,
+            }
             if dry:
                 return {**self._dry_run_result("pointer not moved", **base), "injected": False}
             res = self.bridge.inject_move_path(path)
@@ -1146,9 +1309,39 @@ class AgentKernel:
             button = str(params.get("button", "left"))
             if button not in ("left", "right"):
                 raise ValueError(f"unsupported mouse button: {button}")
-            base = {"x": x, "y": y, "button": button}
+            motion_mode = self._resolve_mouse_motion_mode(params)
+            path: list[tuple[int, int, float]] = []
+            if motion_mode == "human":
+                with self._recorder_lock:
+                    kin = self.recorder.get_kinematics()
+                path = self._build_mouse_path(
+                    self.cursor,
+                    (x, y),
+                    kin,
+                    params=params,
+                    style="bezier",
+                    motion_mode="human",
+                )
+            base = {
+                "x": x,
+                "y": y,
+                "button": button,
+                "motion_mode": motion_mode,
+                "path_len": len(path),
+                "duration_ms": round(sum(p[2] for p in path), 2),
+            }
             if dry:
                 return {**self._dry_run_result("click not injected", **base), "injected": False}
+            if motion_mode == "human" and len(path) > 1:
+                move_res = self.bridge.inject_move_path(path)
+                if not move_res.get("ok"):
+                    return {
+                        "ok": False,
+                        "status": move_res.get("status", "error"),
+                        "error": move_res.get("error", "inject_move_path (click approach) failed"),
+                        **base,
+                    }
+                self.cursor = (x, y)
             res = self.bridge.inject_click(x, y, button=button, restore_cursor=False)
             if not res.get("ok"):
                 return {"ok": False, "status": res.get("status", "error"), "error": res.get("error", "inject_click failed"), **base}
@@ -1158,17 +1351,56 @@ class AgentKernel:
         if method == "mouse.drag":
             fx, fy = int(params["from_x"]), int(params["from_y"])
             tx, ty = int(params["to_x"]), int(params["to_y"])
+            motion_mode = self._resolve_mouse_motion_mode(params)
+            style = str(params.get("style", "bezier"))
+            if style not in ("bezier", "linear"):
+                raise ValueError(f"unsupported mouse style: {style}")
             with self._recorder_lock:
                 kin = self.recorder.get_kinematics()
-            path = generate_mouse_path((fx, fy), (tx, ty), kin, steps=int(params.get("steps", 30)))
-            duration_ms = round(sum(p[2] for p in path), 2)
-            self.cursor = (tx, ty)
-            base = {"path_len": len(path), "duration_ms": duration_ms, "from": [fx, fy], "to": [tx, ty]}
+            path = self._build_mouse_path(
+                (fx, fy),
+                (tx, ty),
+                kin,
+                params=params,
+                style=style,
+                motion_mode=motion_mode,
+            )
+            approach_path: list[tuple[int, int, float]] = []
+            if motion_mode == "human":
+                approach_path = self._build_mouse_path(
+                    self.cursor,
+                    (fx, fy),
+                    kin,
+                    params=params,
+                    style="bezier",
+                    motion_mode="human",
+                )
+            duration_ms = round(sum(p[2] for p in approach_path) + sum(p[2] for p in path), 2)
+            base = {
+                "path_len": len(path),
+                "duration_ms": duration_ms,
+                "approach_len": len(approach_path),
+                "from": [fx, fy],
+                "to": [tx, ty],
+                "motion_mode": motion_mode,
+                "style": style,
+            }
             if dry:
                 return {**self._dry_run_result("drag not injected", **base), "injected": False}
+            if motion_mode == "human" and len(approach_path) > 1:
+                approach_res = self.bridge.inject_move_path(approach_path)
+                if not approach_res.get("ok"):
+                    return {
+                        "ok": False,
+                        "status": approach_res.get("status", "error"),
+                        "error": approach_res.get("error", "inject_move_path (drag approach) failed"),
+                        **base,
+                    }
+                self.cursor = (fx, fy)
             res = self.bridge.inject_move_path(path, drag=True)
             if not res.get("ok"):
                 return {"ok": False, "status": res.get("status", "error"), "error": res.get("error", "inject_move_path(drag) failed"), **base}
+            self.cursor = (tx, ty)
             return {"ok": True, "status": "ok", **base, "injected": True}
 
         if method == "mouse.position":
@@ -1178,6 +1410,20 @@ class AgentKernel:
                 if pos.get("ok"):
                     self.cursor = (int(pos["x"]), int(pos["y"]))
             return {"x": self.cursor[0], "y": self.cursor[1]}
+
+        if method == "mouse.wheel":
+            dy = int(params.get("delta_y", 1))
+            dx = int(params.get("delta_x", 0))
+            if dy == 0 and dx == 0:
+                raise ValueError("mouse.wheel requires non-zero delta_y or delta_x")
+            base = {"delta_y": dy, "delta_x": dx}
+            if dry:
+                return {**self._dry_run_result("wheel not injected", **base), "injected": False}
+            inject = getattr(self.bridge, "inject_wheel", None)
+            res = inject(dy, dx) if callable(inject) else {"ok": False, "status": "unsupported", "error": "wheel injection not implemented"}
+            if not res.get("ok"):
+                return {"ok": False, "status": res.get("status", "error"), "error": res.get("error", "inject_wheel failed"), **base}
+            return {"ok": True, "status": "ok", **base, "injected": True}
 
         # --- 6.4 Keyboard & IME ---
         if method == "key.press":
@@ -1263,6 +1509,73 @@ class AgentKernel:
                 }
                 for r in items
             ]
+
+        # --- 6.5b Direct video stream (DXGI shared output) ---
+        if method == "screen.stream_start":
+            if dry:
+                return self._dry_run_result("video stream not started", running=False, status="dry_run")
+            return self._start_video_stream(params.get("fps"))
+        if method == "screen.stream_stop":
+            if dry:
+                return self._dry_run_result("video stream not stopped", running=False, status="dry_run")
+            return self._stop_video_stream()
+        if method == "screen.stream_status":
+            if dry:
+                return self._dry_run_result("video stream not started", running=False, status="dry_run")
+            if self.video_stream is None:
+                return {
+                    "ok": True,
+                    "status": "stopped",
+                    "running": False,
+                    "fps": self.config.stream_fps,
+                    "buffer_frames": self.config.buffer_frames,
+                    "frames_captured": 0,
+                    "frames_processed": 0,
+                    "keyframe_count": 0,
+                    "events": 0,
+                }
+            return dict(self.video_stream.status())
+        if method == "screen.stream_frame":
+            if dry:
+                return self._dry_run_result("no video frame", frame=None)
+            if self.video_stream is None:
+                return {"ok": False, "status": "not_running", "error": "video stream is not running"}
+            return self.video_stream.latest_frame(include_image=bool(params.get("include_image", True)))
+        if method == "screen.stream_keyframes":
+            if dry:
+                return self._dry_run_result("no video keyframes", keyframes=[])
+            if self.video_stream is None:
+                return {"ok": True, "status": "not_running", "keyframes": []}
+            return self.video_stream.recent_keyframes(
+                limit=int(params.get("limit", 20)), include_image=bool(params.get("include_image", False))
+            )
+        if method == "screen.stream_events":
+            if dry:
+                return self._dry_run_result("no video events", events=[])
+            if self.video_stream is None:
+                return {"ok": True, "status": "not_running", "events": []}
+            since = params.get("since_ms")
+            return self.video_stream.recent_events(
+                limit=int(params.get("limit", 200)), since_ms=int(since) if since is not None else None
+            )
+        if method == "screen.stream_activity":
+            if dry:
+                return self._dry_run_result("no activity report", summary="", timeline=[])
+            if self.video_stream is None:
+                return {
+                    "ok": True,
+                    "status": "not_running",
+                    "running": False,
+                    "frames": 0,
+                    "keyframes": 0,
+                    "events": 0,
+                    "timeline": [],
+                    "summary": "视频流未启动。",
+                }
+            since = params.get("since_ms")
+            return self.video_stream.activity_report(
+                since_ms=int(since) if since is not None else None, limit=int(params.get("limit", 200))
+            )
 
         if method == "ocr.latest":
             with self._rag_lock:
@@ -1440,6 +1753,19 @@ class AgentKernel:
                 if self.kinematics_worker is not None
                 else {"running": False, "status": "dry_run" if dry else "not_started", "consumed": 0, "dropped": 0, "queued": 0}
             )
+            stream_status = (
+                self.video_stream.status()
+                if self.video_stream is not None
+                else {
+                    "ok": True,
+                    "status": "stopped",
+                    "running": False,
+                    "frames_captured": 0,
+                    "frames_processed": 0,
+                    "keyframe_count": 0,
+                    "events": 0,
+                }
+            )
             return {
                 "ok": True,
                 "state": self.state,
@@ -1468,6 +1794,7 @@ class AgentKernel:
                 "display_target_ready": bool(self.virtual_display_ready),
                 "display_mode": self.display_mode,
                 "display_is_virtual": bool(self.display_is_virtual),
+                "display_clone_mode": bool(self.display_clone_mode),
                 "fingerprint_ok": bool(self.fingerprint_ok),
                 "recording_mode": self.recorder.recording_mode,
                 "recording": bool(self.recording_enabled),
@@ -1482,6 +1809,7 @@ class AgentKernel:
                 },
                 "keyframe_pipeline": pipeline_status,
                 "kinematics_worker": worker_status,
+                "video_stream": stream_status,
                 "watchdog": self.watchdog_status(),
                 "hotkey_registered": bool(self.hotkey_registered),
                 "intercept_events": self.intercept_events,

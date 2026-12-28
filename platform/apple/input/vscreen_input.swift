@@ -4,6 +4,7 @@
 //   --position                                                   Report current global pointer position (JSON)
 //   --move <x> <y>                                               Move cursor via CGWarpMouseCursorPosition + mouseMoved event
 //   --click <x> <y> [--button left|right] [--target-pid <pid>]   Click at (x, y); restores original cursor unless --no-restore
+//   --wheel <delta_y> [--wheel-x <delta_x>] [--target-pid <pid>] Inject wheel notches (positive y = up, positive x = right)
 //   --type-unicode <text> [--target-pid <pid>]                   Inject Unicode characters via CGEventPost / CGEventPostToPid
 //   --type-ascii <text> [--delay-ms N] [--target-pid <pid>]      Inject ASCII text as physical key codes (for Wubi/English IME input)
 //   --combo <k1,k2,...> [--target-pid <pid>]                     Inject a key combination such as Ctrl,C
@@ -426,6 +427,35 @@ case "--click":
         CGWarpMouseCursorPosition(o)
     }
     emitJSON(["ok": true, "status": "ok", "action": "click", "x": x, "y": y, "button": rightButton ? "right" : "left"])
+
+case "--wheel":
+    guard args.count >= 3, let dy = Int(args[2]) else {
+        emitJSON(["ok": false, "status": "error", "error": "usage: --wheel <delta_y> [--wheel-x <delta_x>] [--target-pid <pid>]"])
+        exit(64)
+    }
+    let dx = argValue("--wheel-x", in: args).flatMap { Int($0) } ?? 0
+    if dy == 0 && dx == 0 {
+        emitJSON(["ok": false, "status": "error", "error": "delta_y and delta_x cannot both be zero"])
+        exit(64)
+    }
+    guard let ev = CGEvent(
+        scrollWheelEvent2Source: src,
+        units: .line,
+        wheelCount: 2,
+        wheel1: Int32(clamping: dy),
+        wheel2: Int32(clamping: dx),
+        wheel3: 0
+    ) else {
+        emitJSON(["ok": false, "status": "error", "error": "CGEvent scroll wheel creation failed"])
+        exit(1)
+    }
+    tagInjected(ev)
+    if let pid = targetPid {
+        ev.postToPid(pid)
+    } else {
+        ev.post(tap: .cghidEventTap)
+    }
+    emitJSON(["ok": true, "status": "ok", "action": "wheel", "delta_y": dy, "delta_x": dx])
 
 case "--type-unicode":
     guard args.count >= 3 else {

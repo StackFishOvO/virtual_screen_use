@@ -175,8 +175,21 @@ class TestIPCAssembly(unittest.TestCase):
 
         tools = handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, socket_path=self.socket_path, token_dir=self.token_dir)
         tool_names = [t["name"] for t in tools["result"]["tools"]]
-        self.assertEqual(len(tool_names), 18)
-        for expected in ("screen_screenshot", "rag_query", "system_status", "display_status", "input_status", "mouse_position"):
+        self.assertEqual(len(tool_names), 24)
+        for expected in (
+            "screen_screenshot",
+            "screen_stream_status",
+            "screen_stream_frame",
+            "screen_stream_keyframes",
+            "screen_stream_events",
+            "screen_stream_activity",
+            "rag_query",
+            "system_status",
+            "display_status",
+            "input_status",
+            "mouse_wheel",
+            "mouse_position",
+        ):
             self.assertIn(expected, tool_names)
         self.assertNotIn("security_status", tool_names)
 
@@ -190,6 +203,20 @@ class TestIPCAssembly(unittest.TestCase):
         payload = json.loads(shot["result"]["content"][0]["text"])
         self.assertEqual(payload["status"], "dry_run")
         self.assertIsNone(payload["result"]["png_base64"])
+
+        # Wheel injection is a hardware write; in dry-run it must report the
+        # planned delta honestly instead of claiming it was injected.
+        wheel = handle_rpc(
+            {"jsonrpc": "2.0", "id": 30, "method": "tools/call", "params": {"name": "mouse_wheel", "arguments": {"delta_y": -2, "delta_x": 1}}},
+            socket_path=self.socket_path,
+            token_dir=self.token_dir,
+        )
+        self.assertTrue(wheel["result"]["isError"])
+        wheel_payload = json.loads(wheel["result"]["content"][0]["text"])
+        self.assertEqual(wheel_payload["status"], "dry_run")
+        self.assertFalse(wheel_payload["result"]["injected"])
+        self.assertEqual(wheel_payload["result"]["delta_y"], -2)
+        self.assertEqual(wheel_payload["result"]["delta_x"], 1)
 
         # A non-hardware MCP tool succeeds normally.
         waited = handle_rpc(
@@ -257,6 +284,8 @@ class TestIPCAssembly(unittest.TestCase):
         self.assertIn("modules", status)
         with self.assertRaises(VInputError):
             c.mouse_move(200, 150, style="bezier")
+        with self.assertRaises(VInputError):
+            c.mouse_wheel(1)
         with self.assertRaises(VInputError):
             c.call("security.status")
 

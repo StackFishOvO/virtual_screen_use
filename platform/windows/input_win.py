@@ -437,6 +437,28 @@ class WindowsInputAdapter:
             "duration_ms": round(sum(r[2] for r in rows), 2),
         }
 
+    def mouse_wheel(self, delta_y: int, delta_x: int = 0) -> dict[str, Any]:
+        """Inject wheel notches (positive y = up/away, positive x = right).
+
+        One "notch" is one detent of a standard wheel, i.e. ``WHEEL_DELTA``
+        (120) in Win32 units.  It is sent as a single SendInput call.
+        """
+        if self._user32 is None:
+            return {"ok": False, "status": "unsupported", "error": "user32 unavailable"}
+        dy = int(delta_y)
+        dx = int(delta_x)
+        if dy == 0 and dx == 0:
+            return {"ok": False, "status": "error", "error": "delta_y and delta_x cannot both be zero"}
+        events: list[_INPUT] = []
+        if dy:
+            events.append(self._mouse_event(MOUSEEVENTF_WHEEL, data=dy * 120))
+        if dx:
+            events.append(self._mouse_event(MOUSEEVENTF_HWHEEL, data=dx * 120))
+        sent = self._send_inputs(events)
+        if sent != len(events):
+            return {"ok": False, "status": "error", "error": f"SendInput sent {sent}/{len(events)}"}
+        return {"ok": True, "status": "ok", "delta_y": dy, "delta_x": dx}
+
     def mouse_click(
         self,
         x: int,

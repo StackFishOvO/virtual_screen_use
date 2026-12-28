@@ -52,6 +52,18 @@ class TestWindowsInputAdapter(unittest.TestCase):
         # move (1) + button down/up (1) + earlier move (1)
         self.assertEqual(self.mock_user32.SendInput.call_count, 3)
 
+    def test_mouse_wheel_uses_send_input(self) -> None:
+        res = self.adapter.mouse_wheel(2, -1)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["delta_y"], 2)
+        self.assertEqual(res["delta_x"], -1)
+        self.assertEqual(self.mock_user32.SendInput.call_count, 1)
+        sent = self.mock_user32.SendInput.call_args.args
+        self.assertEqual(sent[0], 2)  # vertical + horizontal wheel events
+        bad = self.adapter.mouse_wheel(0, 0)
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["status"], "error")
+
     def test_type_text_and_key_combo(self) -> None:
         t_res = self.adapter.type_text("hi中")
         self.assertTrue(t_res["ok"])
@@ -78,6 +90,81 @@ class TestWindowsInputAdapter(unittest.TestCase):
         self.assertEqual(blocked["foreground_pid"], 1234)
         self.assertIsNone(self.adapter.check_target_pid(1234))
         self.assertIsNone(self.adapter.check_target_pid(None))
+
+
+class TestDisplayConfigHelper(unittest.TestCase):
+    def _dc(self):
+        return sys.modules["_vinput_win_platform_test.display_win"].displayconfig_win
+
+    def test_mode_index_decoding(self) -> None:
+        dc = self._dc()
+        self.assertEqual(dc._mode_index(0x0001FFFF, 0x9), 1)
+        self.assertEqual(dc._mode_index(0x00030005, 0x9), 3)
+        self.assertIsNone(dc._mode_index(0xFFFFFFFF, 0x0))
+        self.assertEqual(dc._mode_index(2, 0x0), 2)
+
+    def test_apply_positions_promotes_virtual_primary(self) -> None:
+        dc = self._dc()
+        paths = (dc._DISPLAYCONFIG_PATH_INFO * 2)()
+        modes = (dc._DISPLAYCONFIG_MODE_INFO * 4)()
+        # path 0: physical source starts at (0, 0); path 1: VDD at (960, 0).
+        for index, mode_index in ((0, 1), (1, 3)):
+            paths[index].sourceInfo.modeInfoIdx = (mode_index << 16) | 0xFFFF
+            paths[index].flags = 0x9
+        modes[1].infoType = dc.DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+        modes[1].u.sourceMode.width = 960
+        modes[1].u.sourceMode.height = 1080
+        modes[1].u.sourceMode.position.x = 0
+        modes[1].u.sourceMode.position.y = 0
+        modes[3].infoType = dc.DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+        modes[3].u.sourceMode.width = 1280
+        modes[3].u.sourceMode.height = 800
+        modes[3].u.sourceMode.position.x = 960
+        modes[3].u.sourceMode.position.y = 0
+        user32 = MagicMock()
+        user32.SetDisplayConfig.return_value = 0
+        monitors = [
+            {"device": r"\\.\DISPLAY1", "x": 0, "y": 0, "width": 960, "height": 1080},
+            {"device": r"\\.\DISPLAY8", "x": 960, "y": 0, "width": 1280, "height": 800},
+        ]
+        entries = [
+            {
+                "device": r"\\.\DISPLAY8",
+                "x": 0,
+                "y": 0,
+                "width": 1280,
+                "height": 800,
+                "primary": True,
+            },
+            {
+                "device": r"\\.\DISPLAY1",
+                "x": 1280,
+                "y": 0,
+                "primary": False,
+            },
+        ]
+        with patch.object(
+            dc,
+            "_query_active_display_config",
+            return_value=(paths, modes, 2, 4, None),
+        ):
+            ok, error, notes = dc.apply_positions(user32, monitors, entries)
+        self.assertTrue(ok)
+        self.assertIsNone(error)
+        self.assertEqual(notes, [])
+        self.assertEqual(
+            (modes[3].u.sourceMode.position.x, modes[3].u.sourceMode.position.y),
+            (0, 0),
+        )
+        self.assertEqual(
+            (modes[1].u.sourceMode.position.x, modes[1].u.sourceMode.position.y),
+            (1280, 0),
+        )
+        self.assertEqual(user32.SetDisplayConfig.call_count, 2)
+        validate_flags = user32.SetDisplayConfig.call_args_list[0].args[4]
+        apply_flags = user32.SetDisplayConfig.call_args_list[1].args[4]
+        self.assertEqual(validate_flags, 0x20 | 0x40 | 0x8000)
+        self.assertEqual(apply_flags, 0x20 | 0x80 | 0x8000)
 
 
 class TestWindowsDisplayAdapter(unittest.TestCase):
@@ -108,6 +195,319 @@ class TestWindowsDisplayAdapter(unittest.TestCase):
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertIn(b"IHDR", png)
         self.assertIn(b"IEND", png)
+
+
+class TestWindowsVirtualDisplay(unittest.TestCase):
+    def _make_harness(self):
+        mock_user32 = MagicMock()
+        mock_user32.GetSystemMetrics.side_effect = lambda idx: 1920 if idx == 0 else 1080
+        vdd = MagicMock()
+        vdd.available.return_value = True
+
+        primary = {
+            "id": 1,
+            "primary": True,
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1080,
+            "resolution": "1920x1080",
+            "device": r"\\.\DISPLAY1",
+            "description": "primary",
+            "device_id": "",
+            "is_virtual": False,
+        }
+        virtual = {
+            "id": 2,
+            "primary": False,
+            "x": 1920,
+            "y": 0,
+            "width": 1920,
+            "height": 1080,
+            "resolution": "1920x1080",
+            "device": r"\\.\DISPLAY2",
+            "description": "Virtual Display Driver",
+            "device_id": "Root\\MttVDD",
+            "is_virtual": True,
+        }
+        state = {"monitors": [primary]}
+
+        def monitors_fn():
+            return [dict(monitor) for monitor in state["monitors"]]
+
+        def set_count(count):
+            if int(count) > 0:
+                if not any(m["device"] == virtual["device"] for m in state["monitors"]):
+                    state["monitors"].append(dict(virtual))
+            else:
+                state["monitors"][:] = [
+                    m for m in state["monitors"] if m["device"] != virtual["device"]
+                ]
+            return True, None
+
+        def apply_topology(entries):
+            for entry in entries:
+                for monitor in state["monitors"]:
+                    if monitor["device"] != entry.get("device"):
+                        continue
+                    monitor["x"] = int(entry.get("x", monitor["x"]))
+                    monitor["y"] = int(entry.get("y", monitor["y"]))
+                    if entry.get("width"):
+                        monitor["width"] = int(entry["width"])
+                    if entry.get("height"):
+                        monitor["height"] = int(entry["height"])
+            for monitor in state["monitors"]:
+                monitor["primary"] = int(monitor.get("x", 0)) == 0 and int(monitor.get("y", 0)) == 0
+                monitor["resolution"] = f"{monitor['width']}x{monitor['height']}"
+            return True, None, []
+
+        vdd.set_display_count.side_effect = set_count
+        disp = _win.WindowsDisplayAdapter(user32=mock_user32, gdi32=MagicMock(), vdd_pipe=vdd)
+        disp._monitors = MagicMock(side_effect=monitors_fn)
+        disp._apply_topology = MagicMock(side_effect=apply_topology)
+        return disp, vdd, state
+
+    def test_vdd_virtual_display_lifecycle(self) -> None:
+        disp, vdd, state = self._make_harness()
+        created = disp.create(1920, 1080, 60)
+        self.assertTrue(created["ok"])
+        self.assertEqual(created["mode"], "mirror")
+        self.assertFalse(created["is_primary"])
+        self.assertTrue(created["is_virtual"])
+        self.assertTrue(created["vdd_created"])
+        self.assertEqual(created["device"], r"\\.\DISPLAY2")
+        self.assertEqual(vdd.set_display_count.call_count, 1)
+        self.assertEqual(vdd.set_display_count.call_args_list[0].args, (1,))
+        primary_monitor = next(m for m in state["monitors"] if m["primary"])
+        virtual_monitor = next(m for m in state["monitors"] if m["is_virtual"])
+        self.assertEqual(primary_monitor["device"], r"\\.\DISPLAY1")
+        self.assertEqual((primary_monitor["x"], primary_monitor["y"]), (0, 0))
+        self.assertFalse(virtual_monitor["primary"])
+        self.assertGreaterEqual(virtual_monitor["x"], 1920)
+
+        status = disp.status()
+        self.assertTrue(status["ready"])
+        self.assertTrue(status["virtual_display_active"])
+        self.assertTrue(status["is_virtual"])
+        self.assertFalse(status["is_primary"])
+        self.assertTrue(status["vdd_pipe_available"])
+        self.assertEqual(status["target_device"], r"\\.\DISPLAY2")
+
+        # The virtual display must never be promotable to the Windows primary.
+        primary = disp.set_primary()
+        self.assertFalse(primary["ok"])
+        self.assertEqual(primary["status"], "forbidden")
+        self.assertFalse(primary["is_primary"])
+        self.assertEqual(primary["mode"], "mirror")
+        self.assertFalse(disp.status()["is_primary"])
+
+        destroyed = disp.destroy()
+        self.assertTrue(destroyed["ok"])
+        self.assertTrue(destroyed["released"])
+        self.assertTrue(destroyed["baseline_restored"])
+        self.assertTrue(destroyed["vdd_removed"])
+        self.assertEqual([c.args[0] for c in vdd.set_display_count.call_args_list], [1, 0])
+        self.assertEqual([m["device"] for m in state["monitors"]], [r"\\.\DISPLAY1"])
+        self.assertFalse(disp.status()["ready"])
+
+    def test_vdd_layout_keeps_physical_primary_and_places_virtual_right(self) -> None:
+        disp, _vdd, _state = self._make_harness()
+        monitors = [
+            {
+                "device": r"\\.\DISPLAY1",
+                "x": 0,
+                "y": 0,
+                "width": 1920,
+                "height": 1080,
+                "primary": True,
+                "is_virtual": False,
+            },
+            {
+                "device": r"\\.\DISPLAY8",
+                "x": 1920,
+                "y": 0,
+                "width": 2560,
+                "height": 1440,
+                "primary": False,
+                "is_virtual": True,
+            },
+            {
+                "device": r"\\.\DISPLAY3",
+                "x": 4480,
+                "y": 0,
+                "width": 2560,
+                "height": 1440,
+                "primary": False,
+                "is_virtual": False,
+            },
+        ]
+        layout = disp._layout_mirror_secondary(monitors, monitors[1], target_width=1280)
+        self.assertEqual(
+            [entry["device"] for entry in layout],
+            [r"\\.\DISPLAY1", r"\\.\DISPLAY3", r"\\.\DISPLAY8"],
+        )
+        self.assertEqual([entry["x"] for entry in layout], [0, 4480, 7040])
+        self.assertTrue(layout[0]["primary"])
+        self.assertFalse(layout[1]["primary"])
+        self.assertFalse(layout[2]["primary"])
+        self.assertEqual(layout[2]["width"], 1280)
+
+    def test_vdd_destroy_removes_preexisting_virtual_monitor(self) -> None:
+        disp, vdd, state = self._make_harness()
+        state["monitors"].append(
+            {
+                "id": 2,
+                "primary": False,
+                "x": 1920,
+                "y": 0,
+                "width": 1920,
+                "height": 1080,
+                "resolution": "1920x1080",
+                "device": r"\\.\DISPLAY2",
+                "description": "Virtual Display Driver",
+                "device_id": "Root\\MttVDD",
+                "is_virtual": True,
+            }
+        )
+        created = disp.create(1920, 1080, 60)
+        self.assertTrue(created["ok"])
+        self.assertEqual(created["mode"], "mirror")
+        self.assertFalse(created["vdd_created"])
+        self.assertEqual(vdd.set_display_count.call_count, 0)
+        destroyed = disp.destroy()
+        self.assertTrue(destroyed["ok"])
+        self.assertTrue(destroyed["vdd_removed"])
+        self.assertEqual([c.args[0] for c in vdd.set_display_count.call_args_list], [0])
+        self.assertEqual([m["device"] for m in state["monitors"]], [r"\\.\DISPLAY1"])
+
+    def test_apply_topology_delegates_to_displayconfig(self) -> None:
+        mock_user32 = MagicMock()
+        disp = _win.WindowsDisplayAdapter(user32=mock_user32, gdi32=MagicMock(), vdd_pipe=None)
+        disp._real_user32 = True
+        monitors = [
+            {"device": r"\\.\DISPLAY1", "x": 0, "y": 0, "width": 2560, "height": 1600},
+            {"device": r"\\.\DISPLAY8", "x": 2560, "y": 0, "width": 2560, "height": 1440},
+        ]
+        disp._monitors = MagicMock(return_value=monitors)
+        entries = [
+            {
+                "device": r"\\.\DISPLAY8",
+                "x": 0,
+                "y": 0,
+                "primary": True,
+            },
+            {
+                "device": r"\\.\DISPLAY1",
+                "x": 2560,
+                "y": 0,
+                "primary": False,
+            },
+        ]
+        display_win_mod = sys.modules["_vinput_win_platform_test.display_win"]
+        with patch.object(
+            display_win_mod.displayconfig_win,
+            "apply_positions",
+            return_value=(True, None, []),
+        ) as apply_positions:
+            ok, error, _notes = disp._apply_topology(entries)
+        self.assertTrue(ok)
+        self.assertIsNone(error)
+        apply_positions.assert_called_once()
+        called_user32, called_monitors, called_entries = apply_positions.call_args.args
+        self.assertIs(called_user32, mock_user32)
+        self.assertEqual(called_monitors, monitors)
+        self.assertEqual(called_entries, entries)
+        mock_user32.ChangeDisplaySettingsExW.assert_not_called()
+
+    def test_vdd_create_falls_back_to_current_mode_when_requested_unsupported(self) -> None:
+        disp, _vdd, state = self._make_harness()
+        state["monitors"].append(
+            {
+                "id": 3,
+                "primary": False,
+                "x": 3840,
+                "y": 0,
+                "width": 1920,
+                "height": 1080,
+                "resolution": "1920x1080",
+                "device": r"\\.\DISPLAY3",
+                "description": "secondary",
+                "device_id": "",
+                "is_virtual": False,
+            }
+        )
+        current_mode = MagicMock(
+            dmPelsWidth=1920, dmPelsHeight=1080, dmDisplayFrequency=60
+        )
+        disp._read_mode = MagicMock(return_value=current_mode)
+        disp._requested_mode_supported = MagicMock(return_value=False)
+        original_apply = disp._apply_topology.side_effect
+        captured: list[list[dict]] = []
+
+        def capture_and_apply(entries):
+            captured.append(entries)
+            return original_apply(entries)
+
+        disp._apply_topology = MagicMock(side_effect=capture_and_apply)
+        created = disp.create(1280, 720, 60)
+        self.assertTrue(created["ok"])
+        self.assertEqual(created["mode"], "mirror")
+        self.assertFalse(created["is_primary"])
+        self.assertEqual(created["width"], 1920)
+        self.assertEqual(created["height"], 1080)
+        self.assertEqual(created["requested_width"], 1280)
+        self.assertIn("not supported by virtual display", created["note"])
+        self.assertEqual(captured[0][0]["x"], 0)
+        self.assertEqual(
+            [entry["x"] for entry in captured[0]],
+            [0, 3840, 5760],
+        )
+        self.assertTrue(captured[0][0]["primary"])
+        self.assertFalse(captured[0][2]["primary"])
+
+    def test_vdd_missing_monitor_falls_back_cleanly(self) -> None:
+        mock_user32 = MagicMock()
+        vdd = MagicMock()
+        vdd.available.return_value = True
+        vdd.set_display_count.return_value = (True, None)
+        primary = {
+            "id": 1,
+            "primary": True,
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1080,
+            "resolution": "1920x1080",
+            "device": r"\\.\DISPLAY1",
+            "description": "primary",
+            "device_id": "",
+            "is_virtual": False,
+        }
+        disp = _win.WindowsDisplayAdapter(user32=mock_user32, gdi32=MagicMock(), vdd_pipe=vdd)
+        disp._monitors = MagicMock(return_value=[dict(primary)])
+        disp._wait_for_virtual_monitor = MagicMock(return_value=None)
+        disp._screen_size = MagicMock(return_value=(1920, 1080))
+
+        created = disp.create(1280, 720, 60)
+        self.assertTrue(created["ok"])
+        self.assertEqual(created["mode"], "primary_fallback")
+        self.assertFalse(created["is_virtual"])
+        self.assertTrue(created["vdd_pipe_available"])
+        self.assertIn("no virtual monitor appeared", created["note"])
+        self.assertEqual([c.args[0] for c in vdd.set_display_count.call_args_list], [1, 0])
+
+    def test_vdd_pipe_client_encodes_utf16(self) -> None:
+        vdd_mod = sys.modules["_vinput_win_platform_test.vdd_win"]
+        client = vdd_mod.VddPipeClient()
+        fake = MagicMock()
+        fake.__enter__.return_value = fake
+        with patch("builtins.open", return_value=fake) as opener:
+            ok, error = client.send("SETDISPLAYCOUNT 1")
+        self.assertTrue(ok)
+        self.assertIsNone(error)
+        opener.assert_called_once_with(vdd_mod.VDD_PIPE_NAME, "rb+", buffering=0)
+        fake.write.assert_called_once_with("SETDISPLAYCOUNT 1".encode("utf-16-le"))
+        self.assertFalse(client.send("x" * 128)[0])
 
 
 class TestWindowsIMEAndHotkey(unittest.TestCase):

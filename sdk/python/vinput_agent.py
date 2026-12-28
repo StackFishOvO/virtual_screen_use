@@ -105,6 +105,9 @@ class Client:
     def mouse_drag(self, from_x: int, from_y: int, to_x: int, to_y: int) -> Any:
         return self.call("mouse.drag", {"from_x": from_x, "from_y": from_y, "to_x": to_x, "to_y": to_y})
 
+    def mouse_wheel(self, delta_y: int = 1, delta_x: int = 0) -> Any:
+        return self.call("mouse.wheel", {"delta_y": int(delta_y), "delta_x": int(delta_x)})
+
     def mouse_position(self) -> Any:
         return self.call("mouse.position")
 

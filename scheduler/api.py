@@ -141,6 +141,13 @@ class SchedulerAPI:
 
         return {"ok": True, "injected_len": total_chars}
 
+    def wheel(self, delta_y: int = 1, delta_x: int = 0) -> dict[str, Any]:
+        """Inject wheel notches; this is the high-level counterpart of mouse.wheel."""
+        if self.dry_run:
+            return {"ok": True, "dry_run": True, "delta_y": int(delta_y), "delta_x": int(delta_x)}
+        res = self.bridge.inject_wheel(int(delta_y), int(delta_x), target_pid=self.target_pid)
+        return {"ok": bool(res.get("ok")), "status": res.get("status"), "error": res.get("error")}
+
     def key_combo(self, keys: list[int]) -> dict[str, Any]:
         """Inject a sequence of virtual key codes."""
         if self.dry_run:

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import threading
 from typing import Any
@@ -152,6 +154,41 @@ def _serve_cli_repl(socket_path: str, token_dir: str, stop_event: threading.Even
     stop_event.set()
 
 
+def _spawn_mirror_panel(cfg: Any) -> None:
+    """Launch the tray/mirror control panel as a separate desktop process."""
+    if sys.platform != "win32" or cfg.dry_run:
+        return
+    if os.environ.get("VINPUT_NO_MIRROR_PANEL"):
+        return
+    args = [sys.executable, "-m", "entrypoints.cli.main"]
+    if getattr(cfg, "config_path", None):
+        args.extend(["--config", str(cfg.config_path)])
+    args.extend(
+        [
+            "panel",
+            "--socket-path",
+            str(cfg.socket_path),
+            "--token-dir",
+            str(cfg.token_dir),
+        ]
+    )
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+        subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+    )
+    try:
+        subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+            close_fds=True,
+        )
+    except OSError:
+        # The daemon must remain usable even if the desktop panel cannot start.
+        pass
+
+
 def run_daemon(cfg: Any, *, pin: str | None, entry: str, mcp_transport: str, mcp_port: int, gui_port: int) -> int:
     """Run the §7.1 lifecycle, start IPC (step 9) and open the requested entry (step 10)."""
     # MCP stdio uses stdout for JSON-RPC, so daemon control messages must go to stderr.
@@ -208,6 +245,11 @@ def run_daemon(cfg: Any, *, pin: str | None, entry: str, mcp_transport: str, mcp
         file=control_stream,
         flush=True,
     )
+
+    # A virtual display must always have a renderer.  The panel is a separate
+    # desktop process so it can be closed/reopened from the system tray without
+    # touching the daemon's lifetime.
+    _spawn_mirror_panel(cfg)
 
     rc = 0
     try:
@@ -293,6 +335,10 @@ def main(argv: list[str] | None = None) -> int:
     p_gui = sub.add_parser("gui", help="Start standalone GUI control panel")
     p_gui.add_argument("--port", type=int, default=8766)
 
+    p_panel = sub.add_parser("panel", help="Start the tray icon + mirror preview control panel")
+    p_panel.add_argument("--socket-path", default=None)
+    p_panel.add_argument("--token-dir", default=None)
+
     args, extra = ap.parse_known_args(argv)
     cfg = load_config(args.config)
 
@@ -339,6 +385,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "gui":
         serve_gui(port=args.port, socket_path=cfg.socket_path, token_dir=cfg.token_dir)
         return 0
+
+    if args.cmd == "panel":
+        from entrypoints.gui.mirror_panel import serve_mirror_panel
+
+        return serve_mirror_panel(
+            socket_path=args.socket_path or cfg.socket_path,
+            token_dir=args.token_dir or cfg.token_dir,
+        )
 
     return 1
 

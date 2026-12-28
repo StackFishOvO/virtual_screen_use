@@ -110,6 +110,10 @@ class Client {
     });
   }
 
+  mouseWheel(deltaY = 1, deltaX = 0) {
+    return this.call("mouse.wheel", { delta_y: deltaY, delta_x: deltaX });
+  }
+
   mousePosition() {
     return this.call("mouse.position");
   }
