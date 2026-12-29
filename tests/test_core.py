@@ -127,6 +127,23 @@ class TestBehavior(unittest.TestCase):
         self.assertEqual(loaded.mouse_steps_per_second, 120.0)
         self.assertEqual(config_to_dict(loaded)["mouse"]["motion_mode"], "instant")
 
+    def test_config_roundtrip_preserves_backslash_paths_across_repeated_saves(self) -> None:
+        cfg = AgentConfig(
+            socket_path=r"\\.\pipe\vinput-agent",
+            token_dir=r"C:\Users\Test User\AppData\Local\Temp\vinput tokens",
+            baseline_path=r"C:\Users\Test User\baseline.json",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "config.yaml"
+            save_config(cfg, path)
+            first = load_config(path)
+            save_config(first, path)
+            second = load_config(path)
+        for loaded in (first, second):
+            self.assertEqual(loaded.socket_path, cfg.socket_path)
+            self.assertEqual(loaded.token_dir, cfg.token_dir)
+            self.assertEqual(loaded.baseline_path, cfg.baseline_path)
+
     def test_wubi_segmentation_and_override(self) -> None:
         segs = segment_text("你好World测试")
         self.assertEqual(segs, [("chinese", "你好"), ("english", "World"), ("chinese", "测试")])

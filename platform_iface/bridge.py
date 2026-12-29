@@ -125,9 +125,20 @@ def _readline_timeout(stream: Any, timeout: float) -> str | None:
 class PlatformBridge:
     """Thin runtime bridge to native display/input/IME/secure-exit helpers."""
 
-    def __init__(self, platform_name: str | None = None, build_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        platform_name: str | None = None,
+        build_dir: str | Path | None = None,
+        *,
+        inject_backend: str = "sendinput",
+        interception_dll_path: str = "",
+        stealth_fallback: bool = False,
+    ) -> None:
         self.platform_name = platform_name or sys.platform
         self.build_dir = Path(build_dir) if build_dir else APPLE_BUILD
+        self.inject_backend = str(inject_backend or "sendinput").strip().lower()
+        self.interception_dll_path = str(interception_dll_path or "").strip()
+        self.stealth_fallback = bool(stealth_fallback)
 
         # Display daemon state
         self._display_proc: subprocess.Popen[str] | None = None
@@ -165,7 +176,11 @@ class PlatformBridge:
                 sys.modules["_vinput_win_platform"] = win_mod
                 spec.loader.exec_module(win_mod)
                 self._win_display = win_mod.WindowsDisplayAdapter()
-                self._win_input = win_mod.WindowsInputAdapter()
+                self._win_input = win_mod.create_windows_input_adapter(
+                    self.inject_backend,
+                    dll_path=self.interception_dll_path,
+                    allow_fallback=self.stealth_fallback,
+                )
                 self._win_ime = win_mod.WindowsIMEAdapter()
                 self._win_hotkey = win_mod.WindowsHotkeyAdapter()
                 self._win_dxgi_cls = getattr(win_mod, "DxgiCapture", None)
@@ -183,6 +198,26 @@ class PlatformBridge:
             display_status = self._win_display.status()
             ime_status = self._win_ime.status() if self._win_ime is not None else {"ok": False, "status": "unsupported"}
             input_status = self._win_input.intercept_status()
+            active_backend = getattr(self._win_input, "backend_name", "sendinput")
+            if active_backend == "interception" and hasattr(self._win_input, "probe"):
+                probe_res = self._win_input.probe()
+                input_caps = {
+                    "ok": bool(probe_res.get("ok")),
+                    "status": probe_res.get("status", "unavailable"),
+                    "backend": "win32_interception",
+                    "dll_path": probe_res.get("dll_path"),
+                    "error": probe_res.get("error"),
+                    "intercept_backend": "win32_low_level_hooks",
+                    "in_process": True,
+                }
+            else:
+                input_caps = {
+                    "ok": True,
+                    "status": "available",
+                    "backend": "win32_sendinput",
+                    "intercept_backend": "win32_low_level_hooks",
+                    "in_process": True,
+                }
             return {
                 "platform": "win32",
                 "display": {
@@ -196,13 +231,7 @@ class PlatformBridge:
                     "vdd_detected": bool(display_status.get("vdd_detected", False)),
                     "note": display_status.get("note", ""),
                 },
-                "input": {
-                    "ok": True,
-                    "status": "available",
-                    "backend": "win32_sendinput",
-                    "intercept_backend": "win32_low_level_hooks",
-                    "in_process": True,
-                },
+                "input": input_caps,
                 "intercept": {
                     "ok": bool(input_status.get("ok", True)),
                     "status": "available",

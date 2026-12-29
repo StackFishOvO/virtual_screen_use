@@ -32,6 +32,8 @@ except Exception:  # pragma: no cover - platform dependent
     ttk = None  # type: ignore[assignment]
 
 from core.ipc_server import send_ipc_request
+from entrypoints.gui.config_panel import ConfigWindow, open_config_file
+from entrypoints.gui.icon_assets import apply_window_icon, default_icon_path
 
 WM_CLOSE = 0x0010
 WM_DESTROY = 0x0002
@@ -50,6 +52,24 @@ TPM_RETURNCMD = 0x0100
 TRAY_MENU_SHOW = 1001
 TRAY_MENU_HIDE = 1002
 TRAY_MENU_EXIT = 1003
+TRAY_MENU_CONFIG = 1004
+TRAY_MENU_OPEN_CONFIG = 1005
+TRAY_MENU_ENABLE = 1006
+TRAY_MENU_VIEW_STREAM = 1007
+TRAY_MENU_VIEW_EVENTS = 1008
+TRAY_MENU_ACTIONS = {
+    TRAY_MENU_SHOW: "show",
+    TRAY_MENU_HIDE: "hide",
+    TRAY_MENU_EXIT: "exit",
+    TRAY_MENU_CONFIG: "config",
+    TRAY_MENU_OPEN_CONFIG: "open_config",
+    TRAY_MENU_ENABLE: "enable",
+    TRAY_MENU_VIEW_STREAM: "view_stream",
+    TRAY_MENU_VIEW_EVENTS: "view_events",
+}
+IMAGE_ICON = 1
+LR_LOADFROMFILE = 0x0010
+LR_DEFAULTSIZE = 0x0040
 
 VIEW_SOURCE_STREAM = "stream"
 VIEW_SOURCE_EVENTS = "events"
@@ -173,6 +193,15 @@ if sys.platform == "win32":
     _shell32.Shell_NotifyIconW.restype = wintypes.BOOL
     _user32.LoadIconW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
     _user32.LoadIconW.restype = wintypes.HANDLE
+    _user32.LoadImageW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPCWSTR,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    _user32.LoadImageW.restype = wintypes.HANDLE
     _user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
     _user32.GetCursorPos.restype = wintypes.BOOL
     _user32.CreatePopupMenu.argtypes = []
@@ -210,8 +239,11 @@ if sys.platform == "win32":
 class _TrayIcon:
     """A tiny Win32 notification-area icon with a popup menu."""
 
-    def __init__(self, events: "queue.Queue[tuple[str, object]]") -> None:
+    def __init__(
+        self, events: "queue.Queue[tuple[str, object]]", icon_path: str | None = None
+    ) -> None:
         self.events = events
+        self.icon_path = icon_path or str(default_icon_path())
         self.hwnd: int | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -235,14 +267,31 @@ class _TrayIcon:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
 
+    def _load_icon(self):
+        if self.icon_path and os.path.isfile(self.icon_path):
+            icon = _user32.LoadImageW(
+                None,
+                self.icon_path,
+                IMAGE_ICON,
+                0,
+                0,
+                LR_LOADFROMFILE | LR_DEFAULTSIZE,
+            )
+            if icon:
+                return icon
+        return _user32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION))
+
     def _run(self) -> None:
         try:
             class_name = f"VInputMirrorPanelTray_{os.getpid()}_{id(self)}"
             hinstance = _kernel32.GetModuleHandleW(None)
+            icon = self._load_icon()
             wc = _WNDCLASSEXW()
             wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
             wc.lpfnWndProc = self._wndproc  # type: ignore[assignment]
             wc.hInstance = hinstance
+            wc.hIcon = icon
+            wc.hIconSm = icon
             wc.lpszClassName = class_name
             if not _user32.RegisterClassExW(ctypes.byref(wc)):
                 # The class may simply already exist from an earlier panel in
@@ -275,8 +324,8 @@ class _TrayIcon:
             nid.uID = 1
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
             nid.uCallbackMessage = TRAY_CALLBACK
-            nid.hIcon = _user32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION))
-            nid.szTip = "vinput 虚拟显示器 · 镜像控制面板"
+            nid.hIcon = icon
+            nid.szTip = "vinput 控制面板"
             if not _shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
                 self.error = f"Shell_NotifyIconW(NIM_ADD) failed: {ctypes.get_last_error()}"
                 self.events.put(("tray_error", self.error))
@@ -318,10 +367,17 @@ class _TrayIcon:
         menu = _user32.CreatePopupMenu()
         if not menu:
             return
-        _user32.AppendMenuW(menu, 0, TRAY_MENU_SHOW, "打开镜像控制面板")
-        _user32.AppendMenuW(menu, 0, TRAY_MENU_HIDE, "收起虚拟显示器")
+        _user32.AppendMenuW(menu, 0, TRAY_MENU_SHOW, "打开控制面板")
+        _user32.AppendMenuW(menu, 0, TRAY_MENU_CONFIG, "配置面板…")
+        _user32.AppendMenuW(menu, 0, TRAY_MENU_OPEN_CONFIG, "打开配置文件")
         _user32.AppendMenuW(menu, 0, 0, None)
-        _user32.AppendMenuW(menu, 0, TRAY_MENU_EXIT, "退出镜像控制面板")
+        _user32.AppendMenuW(menu, 0, TRAY_MENU_ENABLE, "启用镜像 / 恢复窗口")
+        _user32.AppendMenuW(menu, 0, TRAY_MENU_HIDE, "收起虚拟显示器并隐藏")
+        _user32.AppendMenuW(menu, 0, 0, None)
+        _user32.AppendMenuW(menu, 0, TRAY_MENU_VIEW_STREAM, "画面来源：15fps 实时视频")
+        _user32.AppendMenuW(menu, 0, TRAY_MENU_VIEW_EVENTS, "画面来源：仅事件抓取")
+        _user32.AppendMenuW(menu, 0, 0, None)
+        _user32.AppendMenuW(menu, 0, TRAY_MENU_EXIT, "退出控制面板")
         pos = wintypes.POINT()
         _user32.GetCursorPos(ctypes.byref(pos))
         _user32.SetForegroundWindow(hwnd)
@@ -335,12 +391,9 @@ class _TrayIcon:
             None,
         )
         _user32.DestroyMenu(menu)
-        if cmd == TRAY_MENU_SHOW:
-            self.events.put(("tray", "show"))
-        elif cmd == TRAY_MENU_HIDE:
-            self.events.put(("tray", "hide"))
-        elif cmd == TRAY_MENU_EXIT:
-            self.events.put(("tray", "exit"))
+        action = TRAY_MENU_ACTIONS.get(int(cmd))
+        if action:
+            self.events.put(("tray", action))
 
 
 class MirrorPanel:
@@ -365,9 +418,11 @@ class MirrorPanel:
         self._last_event_frame_id: int | None = None
         self._preview_message = "等待虚拟显示器画面…"
         self._resize_after_id: str | None = None
+        self.config_window: ConfigWindow | None = None
 
         self.root = tk.Tk()
-        self.root.title("vinput-agent · 虚拟显示器镜像控制面板")
+        self.root.title("vinput-agent · 控制面板")
+        apply_window_icon(self.root)
         self.root.geometry("1280x760")
         self.root.minsize(760, 520)
         self.root.resizable(True, True)
@@ -379,7 +434,7 @@ class MirrorPanel:
         header.pack(fill="x")
         tk.Label(
             header,
-            text="vinput 虚拟显示器 · 镜像模式",
+            text="vinput 控制面板",
             font=("Microsoft YaHei UI", 16, "bold"),
             fg="#f8fafc",
             bg="#111827",
@@ -435,6 +490,19 @@ class MirrorPanel:
             pady=6,
         )
         self.btn_hide.pack(side="left", padx=(0, 8))
+        self.btn_config = tk.Button(
+            controls,
+            text="配置面板…",
+            command=self._show_config,
+            bg="#1e293b",
+            fg="#e2e8f0",
+            activebackground="#475569",
+            activeforeground="white",
+            relief="flat",
+            padx=14,
+            pady=6,
+        )
+        self.btn_config.pack(side="left", padx=(0, 8))
         tk.Label(
             controls,
             text="画面来源：",
@@ -489,7 +557,7 @@ class MirrorPanel:
         self.preview_canvas.bind("<Configure>", self._on_preview_resize)
         self._show_preview_message(self._preview_message)
 
-        self.tray = _TrayIcon(self.events)
+        self.tray = _TrayIcon(self.events, icon_path=str(default_icon_path()))
         self.tray.start()
         self._monitor_thread = threading.Thread(
             target=self._monitor_loop, name="vinput-mirror-monitor", daemon=True
@@ -637,15 +705,23 @@ class MirrorPanel:
             status.get("stream_running")
             or (stream.get("ok") and stream.get("running"))
         )
-        active = bool((status.get("ok") and status.get("ready")) or stream_running)
+        display_ready = bool(
+            status.get("ok")
+            and status.get("ready")
+            and str(status.get("mode", "")) in ("mirror", "virtual_display")
+        )
+        active = bool(display_ready or stream_running)
         was_active = self._active
         self._active = active
         if active:
-            mode = status.get("mode", "mirror")
-            resolution = status.get("resolution", "未知分辨率")
-            primary_warning = "（警告：被误设为主屏！）" if status.get("is_primary") else "（副屏，主屏保持不变）"
-            stream_text = f" · 视频流 {stream.get('fps', '?')}fps" if stream_running else ""
-            self.status_var.set(f"虚拟显示器：已启用 · {mode} · {resolution} {primary_warning}{stream_text}")
+            if display_ready:
+                mode = status.get("mode", "mirror")
+                resolution = status.get("resolution", "未知分辨率")
+                primary_warning = "（警告：被误设为主屏！）" if status.get("is_primary") else "（副屏，主屏保持不变）"
+                stream_text = f" · 视频流 {stream.get('fps', '?')}fps" if stream_running else ""
+                self.status_var.set(f"虚拟显示器：已启用 · {mode} · {resolution} {primary_warning}{stream_text}")
+            else:
+                self.status_var.set(f"屏幕采集：已启用 · 视频流 {stream.get('fps', '?')}fps")
             if (
                 not self._visible
                 and time.monotonic() >= self._suppress_auto_show_until
@@ -773,11 +849,21 @@ class MirrorPanel:
         self._visible = True
         try:
             self.root.deiconify()
+            # Make the window visible above a full-screen foreground app when
+            # it is opened from the tray or daemon auto-start.
+            self.root.attributes("-topmost", True)
             self.root.lift()
             self.root.focus_force()
+            self.root.after(200, self._release_topmost)
             self.root.after(40, self._refresh_preview)
         except tk.TclError:
             return
+
+    def _release_topmost(self) -> None:
+        try:
+            self.root.attributes("-topmost", False)
+        except tk.TclError:
+            pass
 
     def hide_window(self) -> None:
         self._visible = False
@@ -790,30 +876,94 @@ class MirrorPanel:
     def _handle_tray(self, action: str) -> None:
         if action == "show":
             self._tray_show()
+        elif action == "config":
+            self._show_config()
+        elif action == "open_config":
+            self._open_config_file()
+        elif action == "enable":
+            self._enable_mirror()
         elif action == "hide":
             self._hide_and_release()
+        elif action == "view_stream":
+            self._set_view_mode(VIEW_SOURCE_STREAM)
+        elif action == "view_events":
+            self._set_view_mode(VIEW_SOURCE_EVENTS)
         elif action == "exit":
             self._exit()
+
+    def _show_config(self) -> None:
+        window = self.config_window
+        if window is not None and not getattr(window, "_closed", False):
+            window.show()
+            return
+        try:
+            self.config_window = ConfigWindow(
+                master=self.root,
+                rpc=self._rpc,
+                on_close=self._on_config_window_closed,
+                icon_path=str(default_icon_path()),
+            )
+            self.config_window.show()
+        except Exception as exc:
+            self.status_var.set(f"无法打开配置面板：{exc}")
+            self.show_window()
+
+    def _on_config_window_closed(self) -> None:
+        self.config_window = None
+
+    def _open_config_file(self) -> None:
+        try:
+            result = self._rpc("config.get")
+        except Exception as exc:
+            self.status_var.set(f"读取配置失败：{exc}")
+            return
+        if not result.get("ok"):
+            self.status_var.set(f"读取配置失败：{result.get('error', result.get('status', 'unknown'))}")
+            return
+        path = str(result.get("config_path") or "")
+        if not path:
+            self.status_var.set("daemon 当前没有配置文件路径；配置仅在运行时生效")
+            return
+        if open_config_file(path):
+            self.status_var.set(f"已打开配置文件：{path}")
+        else:
+            self.status_var.set(f"无法打开配置文件：{path}")
+
+    def _set_view_mode(self, mode: str) -> None:
+        label = VIEW_SOURCE_LABELS.get(mode)
+        if label is None:
+            return
+        self.source_var.set(label)
+        self._on_view_source_changed()
+        self._suppress_auto_show_until = 0.0
+        self.show_window()
 
     def _tray_show(self) -> None:
         try:
             status = self._rpc("display.status")
+            stream = self._rpc("screen.stream_status")
         except Exception as exc:
             self.status_var.set(f"无法连接 daemon：{exc}")
             self.show_window()
             return
         self._suppress_auto_show_until = 0.0
+        stream_running = bool(stream.get("ok") and stream.get("running"))
+        merged = dict(status)
+        merged["stream_running"] = stream_running
+        merged["stream"] = stream
         self.show_window()
-        if not (status.get("ok") and status.get("ready")):
-            self._enable_mirror()
+        if (status.get("ok") and status.get("ready")) or stream_running:
+            self._handle_status(merged)
         else:
-            self._handle_status(status)
+            self._enable_mirror()
 
     def _enable_mirror(self) -> None:
         try:
             status = self._rpc("display.status")
             if not (status.get("ok") and status.get("ready")):
-                res = self._rpc("display.create", {})
+                res = self._rpc("screen.stream_start", {})
+                if not res.get("ok"):
+                    res = self._rpc("display.create", {})
                 if not res.get("ok"):
                     self.status_var.set(f"启用镜像失败：{res.get('error', res.get('status', 'unknown'))}")
                     self.show_window()
@@ -826,7 +976,8 @@ class MirrorPanel:
     def _hide_and_release(self) -> None:
         try:
             status = self._rpc("display.status")
-            if status.get("ok") and status.get("ready"):
+            display_active = bool(status.get("ok") and status.get("ready"))
+            if display_active:
                 res = self._rpc("display.release", {})
                 if not res.get("ok"):
                     self.status_var.set(
@@ -834,10 +985,16 @@ class MirrorPanel:
                     )
                     self.show_window()
                     return
-            self._suppress_auto_show_until = time.monotonic() + 5.0
+            # Keep the panel hidden after an explicit close.  GPU capture may
+            # still be running for the main program, so do not let the periodic
+            # status refresh reopen the window until the tray icon is used.
+            self._suppress_auto_show_until = float("inf")
             self._active = False
             self.hide_window()
-            self.status_var.set("虚拟显示器已收起，控制面板保留在系统托盘；点击托盘图标重新启用")
+            if display_active:
+                self.status_var.set("虚拟显示器已收起，控制面板保留在系统托盘；点击托盘图标重新启用")
+            else:
+                self.status_var.set("镜像窗口已隐藏，控制面板保留在系统托盘；后台采集继续运行")
         except Exception as exc:
             self.status_var.set(f"收起失败，保留镜像窗口：{exc}")
             self.show_window()
@@ -851,6 +1008,12 @@ class MirrorPanel:
             status = self._rpc("display.status")
             if status.get("ok") and status.get("ready"):
                 self._rpc("display.release", {})
+        except Exception:
+            pass
+        try:
+            if self.config_window is not None:
+                self.config_window.close()
+                self.config_window = None
         except Exception:
             pass
         try:

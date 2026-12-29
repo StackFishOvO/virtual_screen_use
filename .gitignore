@@ -40,3 +40,4 @@ desktop.ini
 *.token
 *.png
 !tests/fixtures/*.png
+!entrypoints/gui/assets/*.png

@@ -1,7 +1,7 @@
 """Direct video-stream buffer, keyframes, events, and activity summary.
 
 The service is intentionally independent from the capture API: callers pass a
-``capture_fn`` (DXGI duplication in production, a fake in tests).  A capture
+platform capture backend's ``grab`` callable (a fake in tests).  A capture
 thread ingests frames at the target fps, keeps an in-memory ring buffer of
 JPEG previews, detects keyframes from gray-thumbnail differences, runs OCR on
 keyframes in a small serial worker, and records foreground-window and input
@@ -30,7 +30,7 @@ def _clip(text: str, limit: int = 120) -> str:
 
 
 class VideoStreamService:
-    """Continuous DXGI/Duplication-style video stream with keyframe analysis."""
+    """Continuous direct-capture video stream with platform-neutral analysis."""
 
     def __init__(
         self,
@@ -48,7 +48,7 @@ class VideoStreamService:
         rag_lock: threading.RLock | None = None,
         window_provider: Callable[[], dict[str, Any]] | None = None,
         window_poll_ms: int = 500,
-        capture_desc: str = "dxgi",
+        capture_desc: str = "direct",
         log_fn: Callable[[str, dict[str, Any] | None], None] | None = None,
     ) -> None:
         self.capture_fn = capture_fn

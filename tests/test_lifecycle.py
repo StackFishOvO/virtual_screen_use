@@ -701,8 +701,11 @@ class FakeVideoCapture:
         self.running = False
         self.frames = 0
 
+    def backend_name(self):
+        return "fake-video"
+
     def available(self):
-        return {"ok": True, "status": "available", "backend": "dxgi_duplication"}
+        return {"ok": True, "status": "available", "backend": "fake-video"}
 
     def start(self, fps=15):
         self.running = True
@@ -794,12 +797,13 @@ class TestLiveOrchestrationWithFakeBridge(unittest.TestCase):
         self.assertEqual(self.kernel.state, "running")
         statuses = {s["step"]: s["status"] for s in res["steps"]}
         self.assertEqual(statuses[1], "ok")
-        self.assertEqual(statuses[3], "ok")
+        self.assertEqual(statuses[3], "unsupported")
         self.assertEqual(statuses[4], "ok")
         self.assertEqual(statuses[5], "started")
         self.assertEqual(statuses[6], "started")
         self.assertEqual(statuses[7], "ok")
         self.assertEqual(statuses[8], "ok")
+        self.assertFalse(any(call[0] == "display_create" for call in self.bridge.calls))
         self.assertTrue(self.kernel.virtual_display_ready)
         self.assertFalse(self.kernel.virtual_is_primary)
         self.assertTrue(self.kernel.display_is_virtual)
@@ -997,6 +1001,85 @@ class TestLiveOrchestrationWithFakeBridge(unittest.TestCase):
                 "security.change_password", {"old_password": "4321", "new_password": "12"}, role="gui"
             )
 
+    def test_config_update_extended_panel_keys(self) -> None:
+        res = self.kernel.start(pin="0000")
+        self.assertTrue(res["ok"], res)
+        cfg_file = self.tmp / "panel.yaml"
+        self.kernel.config.config_path = str(cfg_file)
+
+        upd = self.kernel.dispatch(
+            "config.update",
+            {
+                "virtual_width": 2560,
+                "virtual_height": 1440,
+                "refresh": 60,
+                "buffer_frames": 16,
+                "buffer_width": 1600,
+                "buffer_height": 900,
+                "stream_fps": 20,
+                "ocr_confidence_threshold": 0.75,
+                "mouse_motion_mode": "instant",
+                "mouse_speed_px_per_sec": 1200,
+                "mouse_min_duration_ms": 80,
+                "mouse_max_duration_ms": 400,
+                "mouse_steps_per_second": 80,
+                "intercept_on_start": False,
+                "inject_backend": "stealth",
+                "stealth_fallback": True,
+                "exit_hotkey": "shift+delete",
+            },
+            role="gui",
+        )
+        self.assertTrue(upd["ok"], upd)
+        self.assertTrue(upd["persisted"])
+        self.assertEqual(
+            set(upd["restart_required"]),
+            {
+                "exit_hotkey",
+                "buffer_frames",
+                "buffer_width",
+                "buffer_height",
+                "stream_fps",
+                "intercept_on_start",
+                "inject_backend",
+                "stealth_fallback",
+            },
+        )
+        self.assertEqual(set(upd["redisplay_required"]), {"virtual_width", "virtual_height", "refresh"})
+        self.assertIn("restart daemon", upd["note"])
+        self.assertIn("recreate virtual display", upd["note"])
+        self.assertEqual(self.kernel.config.virtual_width, 2560)
+        self.assertEqual(self.kernel.config.virtual_height, 1440)
+        self.assertEqual(self.kernel.config.refresh, 60)
+        self.assertEqual(self.kernel.config.buffer_frames, 16)
+        self.assertEqual(self.kernel.config.stream_fps, 20)
+        self.assertAlmostEqual(self.kernel.config.ocr_confidence_threshold, 0.75)
+        self.assertAlmostEqual(self.kernel.rag.ocr_confidence_threshold, 0.75)
+        self.assertEqual(self.kernel.config.mouse_motion_mode, "instant")
+        self.assertAlmostEqual(self.kernel.config.mouse_speed_px_per_sec, 1200)
+        self.assertAlmostEqual(self.kernel.config.mouse_min_duration_ms, 80)
+        self.assertAlmostEqual(self.kernel.config.mouse_max_duration_ms, 400)
+        self.assertAlmostEqual(self.kernel.config.mouse_steps_per_second, 80)
+        self.assertEqual(self.kernel.config.inject_backend, "interception")
+        self.assertTrue(self.kernel.config.stealth_fallback)
+        self.assertTrue(cfg_file.is_file())
+
+        from core.config import load_config
+
+        reloaded = load_config(cfg_file)
+        self.assertEqual(reloaded.virtual_width, 2560)
+        self.assertEqual(reloaded.buffer_frames, 16)
+        self.assertEqual(reloaded.inject_backend, "interception")
+
+        for bad in (
+            {"virtual_width": 10},
+            {"buffer_frames": 0},
+            {"mouse_min_duration_ms": 1000, "mouse_max_duration_ms": 500},
+            {"inject_backend": "bogus"},
+        ):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.kernel.dispatch("config.update", bad, role="gui")
+
     def test_mouse_click_drag_are_smooth_and_instant_skips_approach(self) -> None:
         res = self.kernel.start(pin="0000")
         self.assertTrue(res["ok"], res)
@@ -1188,6 +1271,30 @@ class TestDaemonCLI(unittest.TestCase):
             self.assertTrue(any(e.get("event") == "daemon_stopped" and e.get("ok") for e in events), out_rest)
 
 
+class FakeGpuOnlyBridge(FakeBridge):
+    """No virtual display and no clone mode: only the GPU capture is available."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.video_capture = FakeVideoCapture()
+
+    def display_status(self):
+        return {
+            "ok": True,
+            "status": "ok",
+            "ready": False,
+            "virtual_display_active": False,
+            "is_primary": False,
+            "is_virtual": False,
+            "mode": "primary_fallback",
+            "resolution": "2560x1440",
+            "active_displays": [],
+        }
+
+    def create_video_capture(self):
+        return self.video_capture
+
+
 class TestCloneStreamOrchestration(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -1214,13 +1321,14 @@ class TestCloneStreamOrchestration(unittest.TestCase):
             pass
         self._tmp.cleanup()
 
-    def test_clone_mode_starts_and_releases_stream(self) -> None:
+    def test_clone_mode_starts_stream_and_release_keeps_capture(self) -> None:
         with patch("core.kernel.run_ocr", return_value={"ok": True, "text": "测试OCR", "confidence": 0.9}):
             result = self.kernel.start(pin="0000")
             self.assertTrue(result["ok"], result)
             self.assertTrue(self.kernel.display_clone_mode)
             self.assertFalse(self.kernel.virtual_is_primary)
             self.assertTrue(self.bridge.video_capture.running)
+            self.assertFalse(any(call[0] == "display_create" for call in self.bridge.calls))
             self.assertTrue(
                 _wait_until(lambda: self.kernel.video_stream is not None and self.kernel.video_stream.status()["frames_processed"] >= 3),
             )
@@ -1247,10 +1355,43 @@ class TestCloneStreamOrchestration(unittest.TestCase):
             released = self.kernel.dispatch("display.release", {}, role="gui")
             self.assertTrue(released["ok"], released)
             self.assertFalse(self.kernel.display_clone_mode)
+            # Direct capture is owned by the main program and must not stop just
+            # because an optional virtual display is released.
+            self.assertIsNotNone(self.kernel.video_stream)
+            self.assertTrue(self.bridge.video_capture.running)
+            after = self.kernel.dispatch("screen.stream_status", {}, role="gui")
+            self.assertTrue(after["running"])
+
+            stopped = self.kernel.dispatch("screen.stream_stop", {}, role="gui")
+            self.assertTrue(stopped["ok"], stopped)
             self.assertIsNone(self.kernel.video_stream)
             self.assertFalse(self.bridge.video_capture.running)
-            after = self.kernel.dispatch("screen.stream_status", {}, role="gui")
-            self.assertFalse(after["running"])
+            after_stop = self.kernel.dispatch("screen.stream_status", {}, role="gui")
+            self.assertFalse(after_stop["running"])
+
+    def test_gpu_capture_starts_without_vdd_and_replaces_gdi_pipeline(self) -> None:
+        bridge = FakeGpuOnlyBridge()
+        kernel = AgentKernel(self.cfg, bridge=bridge)
+        try:
+            with patch("core.kernel.run_ocr", return_value={"ok": True, "text": "", "confidence": 0.0}):
+                result = kernel.start(pin="0000")
+            self.assertTrue(result["ok"], result)
+            statuses = {s["step"]: s["status"] for s in result["steps"]}
+            self.assertIn(statuses[3], ("started", "running"))
+            self.assertEqual(statuses[4], "ok")
+            self.assertEqual(statuses[5], "delegated_to_video_stream")
+            self.assertTrue(bridge.video_capture.running)
+            self.assertIsNotNone(kernel.video_stream)
+            self.assertIsNone(kernel.pipeline)
+            self.assertFalse(kernel.display_clone_mode)
+            self.assertFalse(any(call[0] == "display_create" for call in bridge.calls))
+            self.assertFalse(any(call[0] == "display_set_primary" for call in bridge.calls))
+            self.assertTrue(
+                _wait_until(lambda: kernel.video_stream is not None and kernel.video_stream.status()["frames_processed"] >= 1)
+            )
+        finally:
+            kernel.stop()
+        self.assertFalse(bridge.video_capture.running)
 
 
 def _wait_until(predicate, timeout=4.0):

@@ -25,6 +25,9 @@ recording:
 
 input:
   intercept_on_start: true
+  inject_backend: "sendinput" # sendinput (default) | interception (manual opt-in stealth)
+  interception_dll_path: ""   # optional explicit path to interception.dll
+  stealth_fallback: false     # keep false so missing/HVCI-blocked driver fails honestly
 
 mouse:
   motion_mode: "human"        # human | instant (instant for deterministic tests)

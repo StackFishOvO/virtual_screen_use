@@ -38,9 +38,9 @@
 
 ### 2.1 独立虚拟显示器（Windows）
 
-Windows 版本在平台层支持两种显示目标：
+Windows 版本在平台层支持两种显示目标。**2026-12-30 显示后端分工决定：只有 Watch 模式使用 VDD 虚拟屏（多一块显示器）；普通、heavy-duty 及其他非 Watch 模式不再创建 VDD，直接使用显卡端（DXGI Desktop Duplication）采集当前 Windows 输出。**这是目标架构，当前代码尚未完成该收敛（见 §7 的 2026-12-30 补充与待办）：
 
-1. **镜像虚拟屏（`mode="mirror"`，当前唯一验收的虚拟屏模式）**：需要系统已安装签名的 IddCx 虚拟显示驱动（项目按开源 Virtual Display Driver / MttVDD 的控制接口实现）。适配器通过 `\\.\pipe\MTTVirtualDisplayPipe` 发送 UTF-16LE 的 `SETDISPLAYCOUNT 1` 增加一块虚拟监视器；虚拟屏**永远不能被设为主屏**：物理主屏保持 `(0, 0)` 主屏，虚拟屏经 `platform/windows/displayconfig_win.py` 的 `QueryDisplayConfig`/`SetDisplayConfig` 排在物理主屏右侧；`display.set_primary` 对虚拟屏返回 `forbidden`，daemon 启动时若发现虚拟屏 `is_primary=true` 会拒绝启动。整个镜像模式由一个独立进程 `entrypoints/gui/mirror_panel.py` 提供托盘图标和镜像窗口，窗口必须持续渲染虚拟屏画面；关闭/收起窗口会调用 `display.release`（发送 `SETDISPLAYCOUNT 0` 拔掉 VDD），托盘图标保留，点击托盘图标重新拉起并恢复镜像。`display.destroy` 无论虚拟屏是否由本次适配器创建，都会尝试发送 `SETDISPLAYCOUNT 0` 移除虚拟屏。`mode="virtual_display"` 仅保留为历史兼容常量，不再作为主屏切换模式使用。
+1. **镜像虚拟屏（`mode="mirror"`，当前唯一验收的虚拟屏模式；目标中仅 Watch 使用 VDD）**：需要系统已安装签名的 IddCx 虚拟显示驱动（项目按开源 Virtual Display Driver / MttVDD 的控制接口实现）。适配器通过 `\\.\pipe\MTTVirtualDisplayPipe` 发送 UTF-16LE 的 `SETDISPLAYCOUNT 1` 增加一块虚拟监视器；虚拟屏**永远不能被设为主屏**：物理主屏保持 `(0, 0)` 主屏，虚拟屏经 `platform/windows/displayconfig_win.py` 的 `QueryDisplayConfig`/`SetDisplayConfig` 排在物理主屏右侧；`display.set_primary` 对虚拟屏返回 `forbidden`，daemon 启动时若发现虚拟屏 `is_primary=true` 会拒绝启动。整个镜像模式由一个独立进程 `entrypoints/gui/mirror_panel.py` 提供托盘图标和镜像窗口，窗口必须持续渲染虚拟屏画面；关闭/收起窗口会调用 `display.release`（发送 `SETDISPLAYCOUNT 0` 拔掉 VDD），托盘图标保留，点击托盘图标重新拉起并恢复镜像。`display.destroy` 无论虚拟屏是否由本次适配器创建，都会尝试发送 `SETDISPLAYCOUNT 0` 移除虚拟屏。`mode="virtual_display"` 仅保留为历史兼容常量，不再作为主屏切换模式使用。
 2. **真实主屏回退（`mode="primary_fallback"`）**：没有可用驱动、管道不可用、驱动没有在 8 秒内生成虚拟监视器或布局失败时使用。回退是真实主屏的截图/控制目标，不是虚拟屏，所有结果都会明确返回 `mode`、`is_virtual` 与原因。
 
 驱动适配细节：
@@ -59,7 +59,7 @@ Windows 版本在平台层支持两种显示目标：
 - `multimodal_fallback_on_error`：操作失败时升级为多模态截屏
 - `display.set_buffer_config` 对应的 `buffer_frames` / `buffer_width` / `buffer_height`
 
-**注意**：`vision_mode` / `roi_diff_enabled` / `multimodal_fallback_on_error` 仍为配置/测试层预留项，关键帧管线仍按 `keyframe.sample_rate_hz` 采样；但 Windows 复制/全镜像（clone）模式下的直连视频流已实现：daemon 在 `display.create` 检测到 clone 拓扑后自动启动 DXGI Desktop Duplication 视频流，`stream_fps` 与 `buffer_frames` / `buffer_width` / `buffer_height` 实际控制该流。`display.buffer_*` 在 Windows 适配器中也保存状态。不要把它当作通用（扩展模式）视觉流式管线，扩展模式仍走 GDI 截屏。
+**注意**：`vision_mode` / `roi_diff_enabled` / `multimodal_fallback_on_error` 仍为配置/测试层预留项，关键帧管线仍按 `keyframe.sample_rate_hz` 采样；但 Windows 复制/全镜像（clone）模式下的直连视频流已实现：daemon 在 `display.create` 检测到 clone 拓扑后自动启动 DXGI Desktop Duplication 视频流，`stream_fps` 与 `buffer_frames` / `buffer_width` / `buffer_height` 实际控制该流。`display.buffer_*` 在 Windows 适配器中也保存状态。不要把它当作通用（扩展模式）视觉流式管线，扩展模式仍走 GDI 截屏。2026-12-30 的目标架构改为：非 Watch 模式直接使用 GPU/DXGI 采集现有输出，不再依赖 VDD；该接入尚未实现，当前自动 DXGI 流仍仅在 Windows clone 模式下启动。
 
 **直连视频流（2026-12-29 新增）**
 
@@ -69,11 +69,29 @@ Windows 版本在平台层支持两种显示目标：
 - 2026-12-29 实机验证：Windows 进入复制模式后，`display.status` 为 `mode=mirror`、`clone_mode=true`、`is_primary=false`；采集 69.9 秒累计 844 帧、50 个关键帧、59 个事件，正确记录 Chrome 知乎页面、资源管理器、镜像控制面板、托盘窗口等前台窗口切换；全分辨率关键帧 OCR 文本明显优于 1280×720 预览帧 OCR。
 - 限制：DXGI 只能拿到 Windows 共享输出，无法在复制模式下单独选择 VDD；扩展模式下不会自动启动视频流；视频流工具属于只读 MCP 方法，`screen.stream_start/stop` 只通过管理 IPC 暴露给 GUI。测试新增 `tests/test_video_stream.py`（2 项），`tests/test_lifecycle.py` 新增克隆模式流编排测试。
 
-### 2.3 拟人化输入与控制权机制
+### 2.3 拟人化输入与可插拔输入后端（含隐蔽模式与受支持驱动版本）
 
 - `behavior/wubi.py` 提供 `humanize_typing_plan()`，支持小幅度速度波动（默认 `±20%`）与低概率误触回删（默认 `2%`）。
 - `WindowsInputAdapter` 提供 `request_ai_control()` / `release_ai_control()` / `reclaim_control()`，用于预留的 AI 鼠标控制权流程；当前没有默认开启的夺回热键。
 - 内核 `key.type_text` 在 `ime=auto` / `wubi` 下根据五笔可用性决定是否走五笔；五笔码按 ASCII 键送入当前输入法，中文逐字走 Unicode 或 `unicode_fallback`。
+
+#### 可插拔输入后端接口（`InputBackend`）
+
+所有 Windows 输入后端均实现 [platform/windows/input_backend.py](../platform/windows/input_backend.py) 中的 `InputBackend` 协议，并通过工厂函数 `create_windows_input_adapter(backend, dll_path, allow_fallback)` 装配：
+
+- **默认模式（`input.inject_backend: "sendinput"`）**：无需任何第三方驱动，开箱即用，100% 兼容 Win10/11 内存完整性（HVCI）。
+- **隐蔽模式（`input.inject_backend: "interception"`）**：由 [platform/windows/interception_win.py](../platform/windows/interception_win.py) 实现，**绝不自动启用**，必须由用户自行安装驱动并在配置中显式开启。若未找到 `interception.dll` 或驱动被 Win11 HVCI 拦截，`probe()` 与注入调用会诚实返回 `status="unavailable"`；仅当显式配置 `input.stealth_fallback: true` 时才回退 `sendinput`。
+
+#### 受支持的 Windows 前置驱动与版本说明
+
+本包不捆绑任何第三方内核驱动；用户按需自行下载并（以管理员权限）安装受支持的前置组件：
+
+| 类别 | 软件 / 驱动 | 受支持版本 / 协议 | 微软签名 & Win11 HVCI（内存完整性） | 授权与费用 | 备注 |
+|---|---|---|---|---|---|
+| 虚拟显示器 | **MttVDD** (`VirtualDisplayDriver`) | `2.0.1` / `MTTVirtualDisplayPipe` (`IddCx`) | 已签名，兼容 Win11 | 免费开源 | 当前镜像副屏与克隆模式已实机验证 |
+| 虚拟键鼠（HVCI 推荐） | **Applet-LLC `OpenInputBridge`** | 兼容 `interception.dll` C ABI（Win10/11） | 官方付费/商业分发版带 **WHQL 签名**，兼容 **Win11 HVCI** | 源码 MIT 开源；现成 WHQL 签名包需付费获取 | 通过 `input.inject_backend: "interception"` 直接接入 |
+| 虚拟键鼠（HVCI 推荐） | **LizardByte `libvirtualhid`** | UMDF2 + Microsoft **VHF** (`v1.x` / `.msi`) | 官方提供微软生产签名 `.msi`，原生兼容 **Win11 HVCI** | 核心开源；Windows 驱动路径需购买 Virtual HID Driver 授权（年付/买断） | 后续可扩展为独立 `vhf` 后端接入 `InputBackend` |
+| 虚拟键鼠（非 HVCI / VM） | **`oblita/Interception`** | `v1.0.1`（`interception.dll` C ABI） | 含早年数字签名，**不兼容 Win11 HVCI**（需关闭内存完整性） | 免费开源（GPL/LGPL） | 适合 Win11 虚拟机或已关闭内存完整性的测试环境 |
 
 ## 3. 单元测试与实机验证
 
@@ -164,7 +182,7 @@ config-only MCP bundle 连接的是这个已运行的 daemon，所以启动顺�
 
 ## 7. 虚拟屏交互、权限、桌面 UI 与 watch 模式设计分析
 
-> 状态：7.1 滚轮、7.2 内核侧平滑指针、Windows 复制/全镜像模式下的 DXGI 直连视频流已实现；**7.6 的 Windows mirror（镜像）模式和 7.7 的托盘镜像控制面板已部分实现并完成真机闭环**（虚拟屏永不主屏、窗口渲染、关闭收起、托盘重新拉起）；7.8（按进程提权）和 7.4/7.9 安全授权基线等仍待实现；7.3、7.5 等仍是设计分析。2026-12-28 设计决策中与 2026-12-29 补充冲突的部分以下方补充为准。
+> 状态：7.1 滚轮、7.2 内核侧平滑指针、Windows 复制/全镜像模式下的 DXGI 直连视频流已实现；**7.6 的 Windows mirror（镜像）模式和 7.7 的托盘镜像控制面板已部分实现并完成真机闭环**（虚拟屏永不主屏、窗口渲染、关闭收起、托盘重新拉起）；7.8（按进程提权）和 7.4/7.9 安全授权基线等仍待实现；7.3、7.5 等仍是设计分析。2026-12-28 设计决策中与 2026-12-29 补充冲突的部分以下方补充为准。2026-12-30 进一步决定：VDD 仅用于 Watch 模式，其他模式全部改用 GPU 采集现有显示输出（当前代码待落地，见下）。
 
 本轮需求归纳（来自当前开发沟通）：
 
@@ -181,7 +199,7 @@ config-only MCP bundle 连接的是这个已运行的 daemon，所以启动顺�
 
 **已确认的设计决策（2026-12-28）：**
 
-- 显示模式分为 **混合模式**、**镜像模式**（默认）和实验性的 **保密模式**。原“主屏独占模式”改称“镜像模式”：虚拟屏与主屏保持镜像关系，主显示器显示信息，同时 AI 使用虚拟屏采集数据流；配置优先使用“镜像模式”名称。
+- 显示模式分为 **混合模式**、**镜像模式**（默认；2026-12-30 起 VDD/镜像仅 Watch 使用，见下方最新补充）和实验性的 **保密模式**。原“主屏独占模式”改称“镜像模式”：虚拟屏与主屏保持镜像关系，主显示器显示信息，同时 AI 使用虚拟屏采集数据流；配置优先使用“镜像模式”名称。
 - 混合模式下虚拟屏作为独立显示器，并在主屏打开预览窗口（尚未实现）；镜像模式当前由独立镜像窗口渲染虚拟屏内容，窗口在虚拟屏开着时必须存在，不是全屏系统级镜像。
 - AI 切换模式或执行屏幕操作必须逐次获得用户授权；每次需要操作屏幕都需要授权，不能用会话级一次性授权覆盖后续操作。MCP 调用失败必须返回直观、可解释的错误信息。
 - 启动时处于锁定状态，除非用户操作或明确允许，AI 不能调用 MCP；恢复启动密码认证。
@@ -201,6 +219,13 @@ config-only MCP bundle 连接的是这个已运行的 daemon，所以启动顺�
 - 虚拟显示器命名（伪装成真实存在的显示器品牌）目前**尚未实现**，需要自定义 EDID/设备名称，列入 TODO。
 - README 必须显著标出：本软件**几乎没有适配拥有一个以上显示屏的电脑**，这是明显影响正常使用且当前无法解决的严重缺陷。该警告已写入 README 顶部及已知限制。
 - 每次测试前仍必须先显示由 `scripts/test_countdown.py` 提供的 10 秒置顶倒计时（用户 m03948 约定）。
+
+**2026-12-30 显示后端分工（优先于前述默认显示模式描述）：**
+
+- 显示后端职责分离：**只有 Watch 模式需要并创建 VDD 虚拟屏**（额外一块显示器）；普通、heavy-duty 及其他非 Watch 模式的视觉采集不再创建 VDD，统一使用显卡端采集当前 Windows 输出（DXGI Desktop Duplication；macOS 使用其原生采集）。
+- Watch 退出、被取消、超时或收起时，必须立即停止采集并发送 `SETDISPLAYCOUNT 0` 收起 VDD；Watch 下“VDD 永不设为主屏、VDD 开着时必须有镜像窗口、托盘可重新拉起”的约束继续有效。
+- 因此，此前“镜像模式是默认模式”“daemon 启动即自动创建 VDD”是阶段性历史描述；目标架构把 VDD 生命周期绑定到 Watch 会话，普通模式不依赖 VDD。**当前代码仍会在 daemon 启动时自动 `display.create`，且 DXGI 流只在 Windows clone 模式自动启动；该收敛与普通模式 GPU 采集尚未实现，列为待实现和测试项。**
+- VDD 只解决“多一块独立显示器”，不保证规避反作弊或采集检测；GPU 采集同样不等同于不可检测，检测风险需按实际软件和安全模型验证（另见威胁分析相关文档）。
 
 ### 7.1 鼠标滚轮接口（已实现）
 
@@ -316,6 +341,7 @@ config-only MCP bundle 连接的是这个已运行的 daemon，所以启动顺�
 - watch 由 AI 申请，经用户逐次授权后开始；**不再限定仅混合模式，混合模式与镜像模式均可使用**（例如用户需要记录内容时）；保密模式不可用。
 - v1 采用观察模式语义（A）：AI 只获取虚拟屏画面/OCR/关键帧并保持状态标识，不自动点击或键入；鼠标权限仅用于把指针平滑迁移到虚拟屏或窗口（需单独授权）。用户保持物理鼠标，自行把目标窗口拖入虚拟屏；watch 期间不启用低级输入拦截，避免抢走用户输入。
 - 进入、退出和每次屏幕操作都要经过 7.4 的授权流程；watch 是一个有会话 id、目标模式/显示器、scope 与超时的会话状态，不能一次性长期授权。
+- **显示后端（2026-12-30）：** Watch 是唯一需要 VDD 的模式。进入 Watch 时按需启用 VDD 虚拟屏（仍绝不设为主屏，必须有镜像窗口）；退出、撤销或超时立即收起 VDD。非 Watch 模式不创建 VDD，直接使用显卡端采集现有显示输出。
 
 **v1 流程草案：**
 
@@ -324,30 +350,30 @@ config-only MCP bundle 连接的是这个已运行的 daemon，所以启动顺�
 3. daemon 将截屏/OCR 目标绑定到虚拟屏（而不是 `primary_fallback`），状态标识常亮；如授予 `pointer.move`，把指针用平滑轨迹移动到虚拟屏指定位置/中心，不发送按键/点击。
 4. 用户用物理鼠标把目标窗口拖入虚拟屏；混合模式下也可使用预览窗口。daemon 可通过 Windows `EnumWindows` + `MonitorFromWindow` 检测落在目标虚拟屏上的新窗口，记录 pid/hwnd 供状态显示或可选按窗口截屏；不自动移动用户窗口。
 5. watch 默认不启用 `input.intercept_on`；若后续要 AI 控制，再通过单独逐次授权进入控制能力（B 模式不在本阶段范围）。
-6. 退出/撤销/超时：停止采集循环、恢复先前截屏目标、若之前移动了指针且用户同意则平滑移回原位置、清理 watch 状态并记录日志。
+6. 退出/撤销/超时：停止采集循环、收起由 Watch 创建的 VDD（发送 `SETDISPLAYCOUNT 0`）、隐藏镜像窗口（托盘保留）、恢复先前截屏目标、若之前移动了指针且用户同意则平滑移回原位置、清理 watch 状态并记录日志。
 7. 数据：新增 `watch.start/stop/status`（或使用通用 permission + session），UI/MCP 读取状态；返回结构化状态和错误（见 7.4）。
 
 **镜像模式下的注意事项：** 物理屏显示镜像内容，AI 从虚拟屏采集；必须避免 AI 的输出/状态信息覆盖用户正在查看或记录的内容。**风险：** 物理用户和 AI 同时操作指针会发生冲突，watch 期间 AI 不注入按钮/键盘；窗口检测需要排除项目自己的 UI/预览窗/不可见窗口。macOS 无 VDD 时无法把窗口拖入独立虚拟屏，跨平台实现后续补充。
 
 ### 7.6 显示模式：混合、镜像与保密模式
 
-用户已确认删除旧的“主屏独占模式”解释。当前实现状态：镜像模式已按 2026-12-29 补充要求实现为“虚拟屏非主屏 + 物理主屏上的独立镜像窗口 + 托盘控制面板”；混合模式与保密模式仍为设计/TODO。三种模式定义如下：
+用户已确认删除旧的“主屏独占模式”解释。当前实现状态：镜像模式已按 2026-12-29 补充要求实现为“虚拟屏非主屏 + 物理主屏上的独立镜像窗口 + 托盘控制面板”；混合模式与保密模式仍为设计/TODO。**按 2026-12-30 决定，VDD/镜像显示形态只保留给 Watch 模式；非 Watch 模式不创建 VDD，直接使用 GPU 采集现有输出。**三种 VDD 显示模式定义如下：
 
 | 模式 | 画面关系 | 预览窗口 | watch | 状态 |
 |---|---|---|---|---|
 | 混合模式 | 虚拟屏作为独立显示器；主屏打开预览窗口 | 显示 | 支持 | 设计，未实现/未验收 |
-| 镜像模式 | 虚拟屏永不设为主屏，物理主屏保持主屏；独立托盘镜像窗口将虚拟屏内容渲染到物理主屏 | 独立镜像窗口（必须显示，非全屏系统镜像） | 支持 | **默认模式，已部分实现并验收** |
+| 镜像模式 | 虚拟屏永不设为主屏，物理主屏保持主屏；独立托盘镜像窗口将虚拟屏内容渲染到物理主屏 | 独立镜像窗口（必须显示，非全屏系统镜像） | 支持 | **Watch 模式下使用 VDD；已部分实现并验收（非 Watch 模式不默认启用 VDD）** |
 | 保密模式 | 主屏不显示任何内容（黑屏）；断开鼠标；键盘只允许输入密码，密码后回到镜像模式 | 不显示 | 不支持 | 未完善 TODO，仅 VM，设置中不可开启 |
 
 - 配置/界面优先使用名称“镜像模式”，描述为“主显示器显示信息，同时ai使用虚拟屏采集数据流”。原“主屏独占模式”名称废弃。
 - **模式切换**：AI 必须向用户请求并在获得逐次授权后才能切换；用户可以直接在本机 UI 切换。切换完成前后由状态标识和 UI 明确显示当前模式。
 - **旧“主屏独占”的风险**：如果只是把虚拟屏设为 Windows 主显示器，物理屏可能失去可见桌面、难以切回。因此虚拟屏**绝不能设为主屏**；当前实现始终让物理主屏保持 `(0,0)` 主屏，并有明确、始终可用的收起（`display.release`）和托盘重新拉起入口。
-- **当前实现路径（2026-12-29）**：镜像模式现在有两条采集路径。1）扩展模式下 `platform/windows/displayconfig_win.py` 把虚拟屏放在物理主屏右侧副屏，`entrypoints/gui/mirror_panel.py` 在该情况下回退 `screen.screenshot(virtual=True)` 轮询虚拟屏画面；2）Windows 用户切换为“复制/全镜像”时，VDD 成为共享输出的克隆目标（`VDD by MTT` / `DISPLAY#MTT1337`），daemon 在 `display.create` 中自动启动 DXGI Desktop Duplication 视频流，面板改用 `screen.stream_frame` 取帧。两条路径都在主屏独立窗口中渲染；虚拟屏开着时窗口必须存在，关闭窗口会调用 `display.release` 拔掉 VDD 并隐藏到托盘，托盘点击重新拉起。此前设想的“GPU 采集软件镜像 / Windows 原生全屏镜像”尚未作为软件功能实现，Windows 复制模式本身由系统/用户配置，不得宣称软件自己实现了全屏系统级镜像。
+- **当前实现路径（2026-12-29）**：镜像模式现在有两条采集路径。1）扩展模式下 `platform/windows/displayconfig_win.py` 把虚拟屏放在物理主屏右侧副屏，`entrypoints/gui/mirror_panel.py` 在该情况下回退 `screen.screenshot(virtual=True)` 轮询虚拟屏画面；2）Windows 用户切换为“复制/全镜像”时，VDD 成为共享输出的克隆目标（`VDD by MTT` / `DISPLAY#MTT1337`），daemon 在 `display.create` 中自动启动 DXGI Desktop Duplication 视频流，面板改用 `screen.stream_frame` 取帧。两条路径都在主屏独立窗口中渲染；虚拟屏开着时窗口必须存在，关闭窗口会调用 `display.release` 拔掉 VDD 并隐藏到托盘，托盘点击重新拉起。此前设想的“GPU 采集软件镜像 / Windows 原生全屏镜像”尚未作为软件功能实现，Windows 复制模式本身由系统/用户配置，不得宣称软件自己实现了全屏系统级镜像。**待修正（2026-12-30）：** 目前 daemon 启动仍自动调用 `display.create` 并拉起镜像/VDD，这与“仅 Watch 使用 VDD”的目标冲突；后续必须将 VDD 的创建/释放收敛到 Watch 生命周期，普通模式不创建 VDD。
 - **镜像内容与限制**：当前镜像窗口是普通窗口，不是全屏系统级复制。Windows 复制/全镜像（clone）模式下，窗口内容来自 DXGI Desktop Duplication 直连视频流（15fps 环形缓冲、全分辨率关键帧 OCR、前台窗口/输入事件），不是截图轮询；扩展模式仍回退 GDI 截屏。混合模式才规划为“独立虚拟屏 + 主屏预览窗口”，尚未实现；全屏原生镜像/GPU 合成、预览窗口交互、音频/光标显示等仍属后续任务。
 - **混合模式预览技术说明**：Windows 复制/全镜像模式已通过 DXGI Desktop Duplication 直连流实现高帧率采集（`screen.stream_*`，不依赖截屏轮询）；扩展模式仍使用 GDI 截屏，混合模式的独立虚拟屏 + 主屏预览窗尚未实现。预览窗口只采集虚拟屏，虚拟屏不存在/关闭时应显示未连接状态并停止 worker。
 - **输入与坐标**：当前镜像窗口只负责渲染展示，不接收/转发鼠标键盘输入；AI 的注入目标仍是虚拟屏坐标。混合模式预览窗是否允许用户直接操作虚拟屏、是否显示光标/音频等交互细节属于后续待定项；如支持，坐标需按缩放/黑边换算并区分用户操作与 AI 注入。
 - **保密模式（TODO）**：主屏黑屏、鼠标输入断开、键盘只能向密码框输入，正确输入密码后回到镜像模式；当前不完善，只作为 TODO/实验设计，不提供在设置中开启，仅虚拟机验证。普通用户态输入钩子无法可靠拦截 Ctrl+Alt+Del，不能把该模式当作 OS 级安全边界。是否允许 AI 在保密模式下继续采集/操作仍待实现前明确。
-- **无 VDD 时**：仍走 `primary_fallback`，没有独立虚拟屏可镜像；`display.status` 的 `mode`/`is_virtual` 必须如实反映当前能力，不能宣称镜像模式已生效。
+- **无 VDD 时**：目标架构下非 Watch 模式不需要 VDD，直接使用 GPU 采集现有输出；Watch 模式若无可用 VDD/虚拟屏，必须返回明确错误并停止，不能宣称已建立独立虚拟屏。现有 `primary_fallback` 仅为旧实现/采集回退语义，需随 Watch 化调整。
 - **授权**：镜像预览/采集、镜像模式切换以及每个屏幕操作都纳入 7.4 的逐次授权；设置窗口、状态标识、密码框只在物理主屏由独立 UI 显示。
 
 ### 7.7 非 Web 桌面 GUI 与虚拟屏开关
@@ -359,6 +385,7 @@ config-only MCP bundle 连接的是这个已运行的 daemon，所以启动顺�
 - 当前面板窗口支持自由调整大小，预览画面使用 Pillow 按 Canvas 尺寸等比缩放；工具栏“画面来源”可选择“15fps 实时视频”（`screen.stream_frame`）或“仅显示事件抓取”（`screen.stream_keyframes` 最新关键帧，显示关键帧原因、窗口标题与 OCR 文本）。事件模式没有新关键帧时保持等待提示，不会重复渲染同一事件。
 - live daemon 准备完成后会自动以 detached 子进程拉起该面板；设置环境变量 `VINPUT_NO_MIRROR_PANEL=1` 可禁用它，也可手动运行 `python -m entrypoints.cli.main panel --socket-path ... --token-dir ...`。当前面板只覆盖镜像模式、虚拟屏开关/收起、托盘图标与退出；下列完整 UI 规划（权限、模式切换、设置窗口、自动锁等）尚未实现。
 - 已实测：关闭镜像窗口会调用 `display.release` 收起 VDD、模式回到 `primary_fallback`、托盘图标保留；点击托盘可重新拉起镜像并恢复 VDD 副屏；`Shell_NotifyIconGetRect` 验证托盘图标可见（矩形 `2271,1392–2303,1440`）。
+- **2026-12-30 目标调整（尚未实现）：** 上述“daemon 启动自动拉起面板并创建 VDD/进入镜像”的流程属于 v0 现状；按最新分工，VDD 只在 Watch 会话中创建/启用，非 Watch 模式不创建 VDD，直接使用 GPU 采集。托盘进程是否常驻、镜像窗口何时显示需随 Watch 生命周期重新设计。
 
 **完整 UI 进程模型（规划，尚未实现）：**
 
@@ -437,13 +464,13 @@ config-only MCP bundle 连接的是这个已运行的 daemon，所以启动顺�
   - x64 Windows + Control app：`VirtualDriverControl` portable `.exe`；
   - x64 Windows 手动安装：`VirtualDisplayDriver-x64.Driver.Only.zip`；
   - ARM64 Windows 手动安装：`VirtualDisplayDriver-ARM64.Driver.Only.zip`。
-- 安装需要管理员权限（UAC）；Control app 内可完成驱动安装和设置。本机已于 2026-12-29 通过 UAC 提权脚本 + nefcon 完成安装，设备 `ROOT\DISPLAY\0000`（Virtual Display Driver）状态正常，`\\.\pipe\MTTVirtualDisplayPipe` 存在，驱动版本 26.12.3.103；重启后的 live daemon 以 `mirror` 模式运行，物理主屏保持在 `(0,0)` 且仍为主屏，VDD 位于其右侧副屏，不再是主屏。
+- 安装需要管理员权限（UAC）；Control app 内可完成驱动安装和设置。本机已于 2026-12-29 通过 UAC 提权脚本 + nefcon 完成安装，设备 `ROOT\DISPLAY\0000`（Virtual Display Driver）状态正常，`\\.\pipe\MTTVirtualDisplayPipe` 存在，驱动版本 26.12.3.103；当时的 live daemon 以 `mirror` 模式运行，物理主屏保持在 `(0,0)` 且仍为主屏，VDD 位于其右侧副屏，不再是主屏。**2026-12-30 起该验证流程需改为仅由 Watch 会话触发，普通模式不再自动创建 VDD。**
 - 本适配器按 MttVDD 的控制接口实现（`\\.\pipe\MTTVirtualDisplayPipe`、`SETDISPLAYCOUNT` 等，硬件 ID `Root\MttVDD`），不是对所有 IddCx 驱动的通用控制协议；Parsec VDD 等其他虚拟显示驱动即使被关键字探测到，也不一定支持本项目的 create 路径。
 - **显示器命名（TODO，尚未实现）**：当前虚拟屏在系统中显示为 `Generic PnP Monitor`（设备 `Root\MttVDD`，Monitor ID `MONITOR\MTT1337`）。`C:\VirtualDisplayDriver\vdd_settings.xml` 目前只有分辨率/刷新率、monitor 数量/GPU、`customEdid`、`edidIntegration` 等字段，没有简单的“名称/品牌”配置。要伪装成真实显示器品牌，需要生成自定义 EDID（例如使用 Control app 的 EDID Lab，设置厂商/产品/名称字符串，启用 `customEdid` 和 user_edid.bin）；需要谨慎验证，避免与真实显示器 EDID 冲突。本需求目前只写入 TODO，尚未实现。
 - 安装后验证：
   1. `Get-PnpDevice -PresentOnly | ? { $_.FriendlyName -match 'Virtual Display' -or $_.InstanceId -match 'MttVDD' }` 可见设备；
   2. `\\.\pipe\MTTVirtualDisplayPipe` 存在；
-  3. 重启 daemon，`display.create` 返回 `mode="mirror"`、`is_virtual=true`、`is_primary=false`；
+  3. 在 Watch 会话（或专门验证脚本）中触发 VDD 创建（目标架构中仅 Watch 使用 VDD），确认 `display.create` 返回 `mode="mirror"`、`is_virtual=true`、`is_primary=false`；普通模式不应自动创建 VDD；
   4. 再验证 `display.status`、`screen.screenshot`、`display.release` 重新拉起、`display.destroy`，并确认物理主屏始终是主屏；`display.set_primary` 对虚拟屏必须返回 `forbidden`。
 - 本项目不打包也不静默安装第三方驱动；建议用户自行从官方 release 安装，或在 UI 中明确提示后由用户通过 UAC 安装（见 7.8）。
 
@@ -453,22 +480,24 @@ config-only MCP bundle 连接的是这个已运行的 daemon，所以启动顺�
 
 1. **文档与规格定稿**：按 7.4～7.12 固定模式名（混合/镜像/保密）、授权流程、错误结构和 TODO 边界。
 2. **安全与授权基线**：启动锁定 + 本机密码解锁/自动锁（7.9）；逐次屏幕操作授权与审批 UI；设置窗口隔离；MCP 结构化错误；清理默认 `0000` fallback 风险；新增 `ui` 角色权限模型。
-3. **显示模式与采集**：Windows `mirror` 模式已实机验收（虚拟屏永不主屏、物理主屏保持 `(0,0)`、独立镜像窗口 + 托盘面板、`display.release` 收起/拉起）；Windows 复制/全镜像（clone）模式下已实现 DXGI Desktop Duplication 直连视频流（15fps 环形缓冲、关键帧 OCR、事件与活动摘要，面板优先取流帧）；混合模式（独立虚拟屏 + 主屏预览窗）与保密模式尚未实现；全屏系统级镜像/GPU 合成方案未实现，后续另行评估；无 VDD 时保持 `primary_fallback` 诚实语义；VDD 自定义显示名称（仿真实品牌 EDID）列为 TODO。
+3. **显示模式与采集**：Windows `mirror` 模式已实机验收（虚拟屏永不主屏、物理主屏保持 `(0,0)`、独立镜像窗口 + 托盘面板、`display.release` 收起/拉起）；Windows 复制/全镜像（clone）模式下已实现 DXGI Desktop Duplication 直连视频流（15fps 环形缓冲、关键帧 OCR、事件与活动摘要，面板优先取流帧）；混合模式（独立虚拟屏 + 主屏预览窗）与保密模式尚未实现；全屏系统级镜像/GPU 合成方案未实现，后续另行评估；无 VDD 时保持 `primary_fallback` 诚实语义；VDD 自定义显示名称（仿真实品牌 EDID）列为 TODO。**2026-12-30 调整：VDD 生命周期绑定 Watch 会话，非 Watch 模式不自动创建 VDD；普通/扩展模式的 GPU/DXGI 采集接入与测试待实现。**
 4. **平滑指针与 DPI**：统一指针运动器，修复 click/drag 瞬移（内核侧 `move/click/drag` 平滑路径、配置与 MCP 参数已完成）；Windows Per-Monitor V2、时间精度与多 DPI 验证，再扩展 macOS。
 5. **原生 UI**：当前已落地 Tkinter 镜像控制面板 v0（托盘/镜像窗口/虚拟屏开关/关闭收起）；完整的 v1 控制中心技术栈仍待选定（.NET/Avalonia/ImGui），还要补齐模式选择、权限审批、密码解锁、自动锁配置、状态标识和事件订阅。
-6. **watch 模式**：在授权 + UI + 平滑指针基础上实现 7.5 的观察模式；同时支持混合和镜像模式，窗口检测与光标恢复；混合预览窗输入转发按需实现。
+6. **watch 模式**：在授权 + UI + 平滑指针基础上实现 7.5 的观察模式；同时支持混合和镜像模式，窗口检测与光标恢复；混合预览窗输入转发按需实现。**VDD 仅在 Watch 会话内按需创建，退出/取消/超时立即 `SETDISPLAYCOUNT 0` 收起；非 Watch 模式不创建 VDD。**
 7. **提权 helper**：评估实测 VDD 管道是否需要管理员；实现一次性安装 helper 或受控 service；UAC 人工验收。
 8. **平台对齐**：macOS 对应的 UI/TCC/权限/平滑移动/watch 适配；跨平台测试矩阵。
 9. **打包/签名**：Python wheel、Node 包、原生 UI/helper 发布流程；签名/安装说明；`.NET` 或 ImGui 产物分发方式。
 10. **延期项**：任务目标/时间线、定时任务、倒计时 HUD、保密模式实现等按 7.12 处理。
 
 > 2026-12-29 进度：7.1 滚轮、7.2 内核侧平滑指针、7.6 Windows `mirror` 模式（VDD 非主屏 + 独立镜像窗口；复制/全镜像 clone 模式下 DXGI Desktop Duplication 直连视频流、15fps 环形缓冲、关键帧 OCR、窗口/输入事件与活动摘要）和 7.7 v0 托盘镜像控制面板已实现并实测；全量 76 项测试（75 通过、1 个 macOS 跳过）；VDD 已安装、可用 UAC 提权脚本管理；VDD 自定义品牌显示名称尚未实现。下一步按顺序推进第 2 项安全与授权基线。
+>
+> **2026-12-30 规格更新：** VDD 仅用于 Watch 模式，其他模式全部使用显卡端采集现有输出；当前代码仍自动创建 VDD/仅在 clone 模式启动 DXGI 流，需按此目标重构并验证普通模式 GPU 采集。
 
 **仍待实现前确定/细化的项目：**
 
 - 桌面 UI 技术栈选 .NET（WPF/WinForms）/Avalonia/Dear ImGui 中哪一个；是否必须 Windows+macOS 共用同一套 UI 代码。
 - 自动锁“次数”的计数对象；两类空闲时长（AI 无任务、虚拟屏采集停止）是任一触发还是组合触发。
-- 当前扩展模式 mirror 仍回退 Tkinter 窗口轮询 `screen.screenshot(virtual=True)`；Windows 复制/全镜像 clone 模式已用 DXGI 直连视频流取帧。全屏系统级镜像、非 clone 拓扑的 GPU 采集方案、混合预览窗交互、设置窗口技术隔离范围，仍待确定。
+- 当前扩展模式 mirror 仍回退 Tkinter 窗口轮询 `screen.screenshot(virtual=True)`；Windows 复制/全镜像 clone 模式已用 DXGI 直连视频流取帧。全屏系统级镜像、非 clone 拓扑的 GPU 采集方案、混合预览窗交互、设置窗口技术隔离范围，仍待确定。**按 2026-12-30 决定：非 Watch 模式的 GPU/DXGI 采集（含普通/扩展模式）必须替代 VDD；Watch 专用 VDD 生命周期、镜像窗口/托盘与 Watch 的联动尚未实现。**
 - watch 会话细节：退出/超时是否恢复原光标位置；被拖入窗口的检测与可选按窗口截屏；混合预览窗内是否允许用户直接操作虚拟屏。
 - VDD 是仅给链接由用户手动安装，还是由 UI 引导通过 UAC helper 安装；是否需要常驻提权 service；签名计划和发布渠道。
 - 虚拟显示器真实品牌命名：自定义 EDID 的厂商/产品/名称字符串、`customEdid` 启用方式、`user_edid.bin` 部署及与真实显示器 EDID 的冲突验证；当前未实现。
@@ -480,6 +509,6 @@ config-only MCP bundle 连接的是这个已运行的 daemon，所以启动顺�
 - **倒计时 HUD**：参考 QQ 音乐桌面歌词样式，透明/置顶、尽量不抢焦点；支持用户拖动位置并可锁定；位置/DPI 配置可持久化。HUD 属于延期任务，暂不编码。
 - **任务面板交互**：目前只做 **人类独占** 和 **AI 独占**；混合打断功能在操作面板上显示“（维护中）”且不可选中。
 - **保密模式**：按 7.6 的描述作为未完善实验功能保留；只在虚拟机验证，设置界面不提供开启入口，具体实现排后续任务。
-- **其他仍未实现**：任务目标/时间线相关 UI、AI 快速跨屏切换流程、视觉分层/ROI（仍是预留配置；DXGI `stream_fps` 只覆盖 Windows 复制/全镜像模式）、VDD 显示器真实品牌命名（自定义 EDID / 设备名称）。
+- **其他仍未实现**：任务目标/时间线相关 UI、AI 快速跨屏切换流程、视觉分层/ROI（仍是预留配置；DXGI `stream_fps` 只覆盖 Windows 复制/全镜像模式）、VDD 显示器真实品牌命名（自定义 EDID / 设备名称）。**2026-12-30 新增待办：非 Watch 模式普通/扩展输出的 GPU 采集接入；VDD 生命周期改为仅 Watch 创建/收起，daemon 启动不再自动建 VDD。**
 
 **本轮已完成的代码变更**（其余均未实现）：鼠标滚轮接口；`mouse.move/click/drag` 统一平滑指针（`generate_motion_path`、`mouse.*` 配置和 MCP 可选 `motion_mode/steps`）；Windows VDD 安装与 `mirror` 模式（虚拟屏永不设为 Windows 主屏、物理主屏保持在 `(0,0)`、VDD 放右侧副屏、`display.set_primary` 对虚拟屏返回 `forbidden`、`display.release` 收起；SetDisplayConfig 拓扑修复）；独立镜像控制面板 `entrypoints/gui/mirror_panel.py`（托盘图标、镜像窗口、关闭窗口自动收起 VDD、点击托盘重新拉起、可单进程退出；优先 `screen.stream_frame` 取 DXGI 流帧，扩展模式回退截图轮询）；Windows 复制/全镜像 clone 拓扑识别与 `core/video_stream.py` / `platform/windows/dxgi_capture.py`（`dxcam` DXGI Desktop Duplication 直连视频流、15fps 环形缓冲、关键帧、全分辨率 OCR、前台窗口/输入事件、活动摘要；MCP 新增 5 个只读流工具，共 24 个）；server/session 对 `display.release` 的 MCP 限制；Python/Node/SDK/MCP/内核测试适配；`tests/test_windows_platform.py`、`tests/test_lifecycle.py`、`tests/test_mirror_panel.py`、`tests/test_video_stream.py` 新增测试；文档/README 的 19→24 工具、68→76 项测试（75 通过、1 个 macOS 跳过）、多显示器严重限制警告与 VDD 命名 TODO；镜像面板增加窗口等比缩放、“15fps 实时视频/仅显示事件抓取”来源切换及对应测试。仍待：逐次授权/启动锁/自动锁安全基线、完整 v1 UI、VDD 命名、全屏/GPU 镜像与混合模式、watch、提权 helper、macOS 同步，以及平滑指针的 Windows Per-Monitor DPI/高精度定时和 macOS 真机验证。

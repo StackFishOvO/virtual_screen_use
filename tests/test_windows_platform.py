@@ -647,6 +647,76 @@ class TestNewFeatures(unittest.TestCase):
         self.assertGreater(prof["mouse"]["speed_mean"], 0)
         self.assertGreater(prof["mouse"]["bezier_deviation_mean"], 0)
 
+    def test_interception_backend_missing_dll_is_honest(self) -> None:
+        adapter = _win.InterceptionInputAdapter(dll_path=r"C:\nonexistent\interception.dll", user32=MagicMock())
+        self.assertIsInstance(adapter, _win.InputBackend)
+        probe = adapter.probe()
+        self.assertFalse(probe["ok"])
+        self.assertEqual(probe["status"], "unavailable")
+        self.assertEqual(probe["backend"], "interception")
+        res = adapter.mouse_move(100, 200)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "unavailable")
+
+    def test_interception_backend_with_mock_dll(self) -> None:
+        fake_dll = MagicMock()
+        fake_dll.interception_create_context.return_value = 12345
+        fake_dll.interception_is_mouse.side_effect = lambda d: 1 if d == 11 else 0
+        fake_dll.interception_is_keyboard.side_effect = lambda d: 1 if d == 1 else 0
+        fake_dll.interception_send.return_value = 1
+
+        fake_user32 = MagicMock()
+        fake_user32.GetSystemMetrics.side_effect = lambda idx: {0: 1920, 1: 1080, 76: 0, 77: 0, 78: 1920, 79: 1080}.get(idx, 0)
+        fake_user32.MapVirtualKeyW.return_value = 0x1E
+
+        adapter = _win.InterceptionInputAdapter(dll=fake_dll, user32=fake_user32)
+        probe = adapter.probe()
+        self.assertTrue(probe["ok"])
+        self.assertEqual(probe["mouse_device"], 11)
+        self.assertEqual(probe["keyboard_device"], 1)
+
+        mv = adapter.mouse_move(960, 540)
+        self.assertTrue(mv["ok"])
+        self.assertEqual(mv["backend"], "interception")
+        clk = adapter.mouse_click(100, 200, button="left")
+        self.assertTrue(clk["ok"])
+        wh = adapter.mouse_wheel(-3)
+        self.assertTrue(wh["ok"])
+        cmb = adapter.key_combo(["Ctrl", "A"])
+        self.assertTrue(cmb["ok"])
+        self.assertGreaterEqual(fake_dll.interception_send.call_count, 5)
+
+    def test_input_backend_factory_and_config_default(self) -> None:
+        from core.config import AgentConfig, load_config
+        import tempfile
+
+        default_adapter = _win.create_windows_input_adapter("sendinput")
+        self.assertIsInstance(default_adapter, _win.WindowsInputAdapter)
+
+        # Missing driver with allow_fallback=False stays interception & reports unavailable
+        stealth_adapter = _win.create_windows_input_adapter(
+            "interception", dll_path=r"C:\nonexistent\interception.dll", allow_fallback=False
+        )
+        self.assertEqual(stealth_adapter.backend_name, "interception")
+        self.assertFalse(stealth_adapter.probe()["ok"])
+
+        # With allow_fallback=True, falls back cleanly to WindowsInputAdapter
+        fb_adapter = _win.create_windows_input_adapter(
+            "interception", dll_path=r"C:\nonexistent\interception.dll", allow_fallback=True
+        )
+        self.assertIsInstance(fb_adapter, _win.WindowsInputAdapter)
+
+        cfg_default = AgentConfig()
+        self.assertEqual(cfg_default.inject_backend, "sendinput")
+        self.assertFalse(cfg_default.stealth_fallback)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "cfg.yaml"
+            p.write_text("input:\n  inject_backend: interception\n  stealth_fallback: true\n", encoding="utf-8")
+            loaded = load_config(p)
+            self.assertEqual(loaded.inject_backend, "interception")
+            self.assertTrue(loaded.stealth_fallback)
+
 
 if __name__ == "__main__":
     unittest.main()

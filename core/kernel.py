@@ -11,8 +11,10 @@ Runtime modes:
 
 Startup lifecycle:
   1 fingerprint baseline gate (refuse + log on failure) → 2 config →
-  3 display.create → 4 display.set_primary → 5 keyframe/OCR thread →
-  6 kinematics thread → 7 input.intercept_on → 8 exit hotkey →
+  3 direct video capture (GPU/DXGI where the platform adapter provides it) →
+  4 verify any existing virtual display is not primary → 5 keyframe/OCR stream
+  or legacy screenshot pipeline fallback → 6 kinematics thread →
+  7 input.intercept_on → 8 exit hotkey →
   9 IPC (started by caller) → 10 entrypoints (opened by CLI).
 """
 
@@ -35,6 +37,7 @@ from behavior import KinematicsRecorder, WubiEncoder, generate_motion_path
 from macro import MacroStep, expand_macro, list_macros, register_macro
 from ocr import KeyframeExtractor, run_ocr
 from platform_iface.bridge import PlatformBridge, REPO_ROOT, parse_hotkey_spec
+from platform_iface.video_capture import VideoCaptureBackend
 from rag import RAGIndex
 from security import (
     FailureTracker,
@@ -71,7 +74,11 @@ class AgentKernel:
             token_dir=self.config.token_dir,
             script_allowed_methods=self.config.script_allowed_methods,
         )
-        self.bridge = bridge or PlatformBridge()
+        self.bridge = bridge or PlatformBridge(
+            inject_backend=self.config.inject_backend,
+            interception_dll_path=self.config.interception_dll_path,
+            stealth_fallback=self.config.stealth_fallback,
+        )
         self.recorder = KinematicsRecorder(buffer_size=self.config.buffer_frames)
         self.recorder.set_mode("time" if self.config.recording_mode == "time" else "event")
         self.wubi = WubiEncoder()
@@ -145,7 +152,7 @@ class AgentKernel:
         self.pipeline: KeyframePipeline | None = None
         self.kinematics_worker: KinematicsWorker | None = None
         self.video_stream: VideoStreamService | None = None
-        self._video_capture: Any = None
+        self._video_capture: VideoCaptureBackend | None = None
         self._stream_lock = threading.RLock()
         self._lifecycle_lock = threading.RLock()
         self._exit_lock = threading.RLock()
@@ -297,27 +304,25 @@ class AgentKernel:
                 }
             )
 
-            # Step 3: display.create.
-            r3 = self.dispatch(
-                "display.create",
-                {
-                    "width": self.config.virtual_width,
-                    "height": self.config.virtual_height,
-                    "refresh": self.config.refresh,
-                },
-                role="gui",
-            )
+            # Step 3: start the platform-neutral direct video-capture backend.
+            # Platforms without a stream backend (for example a host without a
+            # capture implementation yet) keep the legacy screenshot pipeline
+            # as a fallback; VDD creation is deliberately not part of startup.
+            if dry:
+                r3 = self._dry_run_result("video capture not started", running=False)
+            else:
+                r3 = self._start_video_stream()
+            r3_status = str(r3.get("status", "error"))
             steps.append(
                 {
                     "step": 3,
-                    "name": "display.create",
-                    "ok": bool(r3.get("ok")),
-                    "status": r3.get("status", "error"),
-                    "display_id": r3.get("display_id"),
+                    "name": "video_capture",
+                    "ok": bool(r3.get("ok")) or r3_status == "unsupported",
+                    "status": r3_status,
+                    "backend": r3.get("backend") or r3.get("capture_backend"),
+                    "error": r3.get("error"),
                 }
             )
-            if not dry and not r3.get("ok"):
-                return self._startup_abort(steps, 3, r3)
 
             # Step 4: verify mirror invariant.  The virtual display must never
             # be promoted to the Windows primary display.
@@ -367,21 +372,32 @@ class AgentKernel:
                     {"step": 6, "name": "kinematics_worker", "ok": False, "status": "dry_run"}
                 )
             else:
-                p_ok, p_err = self._start_pipeline()
-                steps.append(
-                    {
-                        "step": 5,
-                        "name": "keyframe_pipeline",
-                        "ok": p_ok,
-                        "status": "started" if p_ok else "error",
-                        "sample_rate_hz": self.config.sample_rate_hz,
-                        "error": p_err,
-                    }
-                )
-                if not p_ok:
-                    return self._startup_abort(
-                        steps, 5, {"ok": False, "status": "error", "error": p_err or "pipeline failed to start"}
+                if self.video_stream is not None and self.video_stream.running:
+                    steps.append(
+                        {
+                            "step": 5,
+                            "name": "keyframe_pipeline",
+                            "ok": True,
+                            "status": "delegated_to_video_stream",
+                            "sample_rate_hz": self.config.sample_rate_hz,
+                        }
                     )
+                else:
+                    p_ok, p_err = self._start_pipeline()
+                    steps.append(
+                        {
+                            "step": 5,
+                            "name": "keyframe_pipeline",
+                            "ok": p_ok,
+                            "status": "started" if p_ok else "error",
+                            "sample_rate_hz": self.config.sample_rate_hz,
+                            "error": p_err,
+                        }
+                    )
+                    if not p_ok:
+                        return self._startup_abort(
+                            steps, 5, {"ok": False, "status": "error", "error": p_err or "pipeline failed to start"}
+                        )
                 w_ok, w_err = self._start_kinematics_worker()
                 steps.append(
                     {
@@ -564,7 +580,7 @@ class AgentKernel:
                 pass
 
     def _start_video_stream(self, fps: int | None = None) -> dict[str, Any]:
-        """Start direct (DXGI) capture and the in-memory activity stream."""
+        """Start direct platform capture and the in-memory activity stream."""
         with self._stream_lock:
             if self.config.dry_run:
                 return self._dry_run_result("video stream not started", running=False)
@@ -573,15 +589,36 @@ class AgentKernel:
             factory = getattr(self.bridge, "create_video_capture", None)
             capture = factory() if callable(factory) else None
             if capture is None:
-                return {"ok": False, "status": "unsupported", "error": "direct video capture is not available on this platform"}
+                return {
+                    "ok": False,
+                    "status": "unsupported",
+                    "error": "direct video capture is not available on this platform",
+                }
+            backend_getter = getattr(capture, "backend_name", None)
+            try:
+                backend_name = (
+                    str(backend_getter()) if callable(backend_getter) else type(capture).__name__
+                )
+            except Exception:
+                backend_name = type(capture).__name__
             if hasattr(capture, "available"):
                 avail = capture.available()
                 if not avail.get("ok"):
-                    return {"ok": False, "status": "unavailable", "error": str(avail.get("error") or "capture unavailable")}
+                    return {
+                        "ok": False,
+                        "status": "unavailable",
+                        "backend": backend_name,
+                        "error": str(avail.get("error") or "capture unavailable"),
+                    }
             fps = max(1, min(60, int(fps or self.config.stream_fps)))
             ok, err = capture.start(fps)
             if not ok:
-                return {"ok": False, "status": "error", "error": err or "DXGI capture failed to start"}
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "backend": backend_name,
+                    "error": err or "video capture failed to start",
+                }
             provider = getattr(self.bridge, "foreground_window_info", None)
             stream = VideoStreamService(
                 capture.grab,
@@ -595,7 +632,7 @@ class AgentKernel:
                 rag=self.rag,
                 rag_lock=self._rag_lock,
                 window_provider=provider if callable(provider) else None,
-                capture_desc="dxgi_duplication",
+                capture_desc=backend_name,
                 log_fn=lambda ev, extra: self._log_event(ev, extra),
             )
             self._video_capture = capture
@@ -603,8 +640,13 @@ class AgentKernel:
             started = stream.start()
             if not started.get("ok"):
                 self._stop_video_stream()
-                return {"ok": False, "status": "error", "error": "video stream did not start"}
-            self._log_event("video_stream.started", {"fps": fps, "backend": "dxgi_duplication"})
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "backend": backend_name,
+                    "error": "video stream did not start",
+                }
+            self._log_event("video_stream.started", {"fps": fps, "backend": backend_name})
             return {"ok": True, "status": "started", **stream.status()}
 
     def _stop_video_stream(self) -> dict[str, Any]:
@@ -1110,8 +1152,6 @@ class AgentKernel:
                 res.setdefault("width", w)
                 res.setdefault("height", h)
                 self._log_event("display.created", {"display_id": self.virtual_display_id, "width": w, "height": h})
-                if self.display_clone_mode:
-                    res["video_stream"] = self._start_video_stream()
             return res
 
         if method == "display.set_primary":
@@ -1132,7 +1172,6 @@ class AgentKernel:
                 return self._dry_run_result("virtual display not released", released=False)
             res = self.bridge.display_release()
             if res.get("ok"):
-                self._stop_video_stream()
                 self.virtual_display_ready = False
                 self.virtual_display_id = None
                 self.virtual_is_primary = False
@@ -1260,6 +1299,7 @@ class AgentKernel:
                 "recent_events": list(self.intercept_recent)[-20:],
                 "secure_input_enabled": bool(caps.get("secure_input_enabled", False)),
                 "platform_status": "dry_run" if dry else caps.get("status", "unknown"),
+                "inject_backend": caps.get("backend", self.config.inject_backend),
                 "dry_run": dry,
             }
 
@@ -1510,7 +1550,7 @@ class AgentKernel:
                 for r in items
             ]
 
-        # --- 6.5b Direct video stream (DXGI shared output) ---
+        # --- 6.5b Direct video stream (platform capture backend) ---
         if method == "screen.stream_start":
             if dry:
                 return self._dry_run_result("video stream not started", running=False, status="dry_run")
@@ -1914,11 +1954,29 @@ class AgentKernel:
             "frame_diff_threshold",
             "max_interval_ms",
             "ocr_engine",
+            "ocr_confidence_threshold",
+            "virtual_width",
+            "virtual_height",
+            "refresh",
+            "buffer_frames",
+            "buffer_width",
+            "buffer_height",
+            "stream_fps",
+            "mouse_motion_mode",
+            "mouse_speed_px_per_sec",
+            "mouse_min_duration_ms",
+            "mouse_max_duration_ms",
+            "mouse_steps_per_second",
+            "intercept_on_start",
+            "inject_backend",
+            "stealth_fallback",
         }
         unknown = sorted(set(params) - allowed)
         if unknown:
             raise ValueError(f"config.update: unsupported keys: {', '.join(unknown)}")
         updated: list[str] = []
+        restart_required: list[str] = []
+        redisplay_required: list[str] = []
         if "url_whitelist" in params:
             raw = params["url_whitelist"]
             if not isinstance(raw, list):
@@ -1953,6 +2011,7 @@ class AgentKernel:
                 raise ValueError(f"config.update: invalid exit_hotkey: {exc}") from exc
             self.config.exit_hotkey = spec
             updated.append("exit_hotkey")
+            restart_required.append("exit_hotkey")
         if "recording_mode" in params:
             mode = str(params["recording_mode"])
             if mode not in ("time", "event"):
@@ -1991,6 +2050,119 @@ class AgentKernel:
         if "ocr_engine" in params:
             self.config.ocr_engine = str(params["ocr_engine"])
             updated.append("ocr_engine")
+        if "ocr_confidence_threshold" in params:
+            threshold = float(params["ocr_confidence_threshold"])
+            if not 0.0 <= threshold <= 1.0:
+                raise ValueError("config.update: ocr_confidence_threshold must be within 0..1")
+            self.config.ocr_confidence_threshold = threshold
+            self.rag.ocr_confidence_threshold = threshold
+            updated.append("ocr_confidence_threshold")
+        if "virtual_width" in params:
+            width = int(params["virtual_width"])
+            if not 320 <= width <= 7680:
+                raise ValueError("config.update: virtual_width must be within 320..7680")
+            self.config.virtual_width = width
+            updated.append("virtual_width")
+            redisplay_required.append("virtual_width")
+        if "virtual_height" in params:
+            height = int(params["virtual_height"])
+            if not 240 <= height <= 4320:
+                raise ValueError("config.update: virtual_height must be within 240..4320")
+            self.config.virtual_height = height
+            updated.append("virtual_height")
+            redisplay_required.append("virtual_height")
+        if "refresh" in params:
+            refresh = int(params["refresh"])
+            if not 1 <= refresh <= 360:
+                raise ValueError("config.update: refresh must be within 1..360")
+            self.config.refresh = refresh
+            updated.append("refresh")
+            redisplay_required.append("refresh")
+        if "buffer_frames" in params:
+            frames = int(params["buffer_frames"])
+            if not 1 <= frames <= 120:
+                raise ValueError("config.update: buffer_frames must be within 1..120")
+            self.config.buffer_frames = frames
+            updated.append("buffer_frames")
+            restart_required.append("buffer_frames")
+        if "buffer_width" in params:
+            width = int(params["buffer_width"])
+            if not 160 <= width <= 3840:
+                raise ValueError("config.update: buffer_width must be within 160..3840")
+            self.config.buffer_width = width
+            updated.append("buffer_width")
+            restart_required.append("buffer_width")
+        if "buffer_height" in params:
+            height = int(params["buffer_height"])
+            if not 120 <= height <= 2160:
+                raise ValueError("config.update: buffer_height must be within 120..2160")
+            self.config.buffer_height = height
+            updated.append("buffer_height")
+            restart_required.append("buffer_height")
+        if "stream_fps" in params:
+            fps = int(params["stream_fps"])
+            if not 1 <= fps <= 60:
+                raise ValueError("config.update: stream_fps must be within 1..60")
+            self.config.stream_fps = fps
+            updated.append("stream_fps")
+            restart_required.append("stream_fps")
+        if "mouse_motion_mode" in params:
+            motion_mode = str(params["mouse_motion_mode"]).strip().lower()
+            if motion_mode not in ("human", "instant"):
+                raise ValueError("config.update: mouse_motion_mode must be 'human' or 'instant'")
+            self.config.mouse_motion_mode = motion_mode
+            updated.append("mouse_motion_mode")
+        if "mouse_speed_px_per_sec" in params:
+            speed = float(params["mouse_speed_px_per_sec"])
+            if speed < 0:
+                raise ValueError("config.update: mouse_speed_px_per_sec must be >= 0")
+            self.config.mouse_speed_px_per_sec = speed
+            updated.append("mouse_speed_px_per_sec")
+        min_duration = (
+            float(params["mouse_min_duration_ms"])
+            if "mouse_min_duration_ms" in params
+            else self.config.mouse_min_duration_ms
+        )
+        max_duration = (
+            float(params["mouse_max_duration_ms"])
+            if "mouse_max_duration_ms" in params
+            else self.config.mouse_max_duration_ms
+        )
+        if min_duration < 0 or max_duration < 0:
+            raise ValueError("config.update: mouse durations must be >= 0")
+        if min_duration > max_duration:
+            raise ValueError("config.update: mouse_min_duration_ms must be <= mouse_max_duration_ms")
+        if "mouse_min_duration_ms" in params:
+            self.config.mouse_min_duration_ms = min_duration
+            updated.append("mouse_min_duration_ms")
+        if "mouse_max_duration_ms" in params:
+            self.config.mouse_max_duration_ms = max_duration
+            updated.append("mouse_max_duration_ms")
+        if "mouse_steps_per_second" in params:
+            steps = float(params["mouse_steps_per_second"])
+            if steps < 0:
+                raise ValueError("config.update: mouse_steps_per_second must be >= 0")
+            self.config.mouse_steps_per_second = steps
+            updated.append("mouse_steps_per_second")
+        if "intercept_on_start" in params:
+            self.config.intercept_on_start = bool(params["intercept_on_start"])
+            updated.append("intercept_on_start")
+            restart_required.append("intercept_on_start")
+        if "inject_backend" in params:
+            raw_backend = str(params["inject_backend"]).strip().lower()
+            if raw_backend in ("default", "sendinput", "send_input"):
+                backend = "sendinput"
+            elif raw_backend in ("stealth", "interception"):
+                backend = "interception"
+            else:
+                raise ValueError("config.update: inject_backend must be 'sendinput' or 'interception'")
+            self.config.inject_backend = backend
+            updated.append("inject_backend")
+            restart_required.append("inject_backend")
+        if "stealth_fallback" in params:
+            self.config.stealth_fallback = bool(params["stealth_fallback"])
+            updated.append("stealth_fallback")
+            restart_required.append("stealth_fallback")
 
         persisted = False
         persist_error: str | None = None
@@ -2008,8 +2180,16 @@ class AgentKernel:
             "persisted": persisted,
             "config_path": self.config.config_path,
             "config": config_to_dict(self.config),
-            "note": "exit_hotkey changes take effect on the next daemon start",
+            "restart_required": restart_required,
+            "redisplay_required": redisplay_required,
         }
+        if restart_required or redisplay_required:
+            notes: list[str] = []
+            if restart_required:
+                notes.append("restart daemon to apply: " + ", ".join(restart_required))
+            if redisplay_required:
+                notes.append("recreate virtual display to apply: " + ", ".join(redisplay_required))
+            out["note"] = "; ".join(notes)
         if persist_error:
             out["persist_error"] = persist_error
         return out

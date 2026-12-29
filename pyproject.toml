@@ -42,4 +42,5 @@ packages = [
 
 [tool.setuptools.package-data]
 behavior = ["wubi_map.json"]
+"entrypoints.gui" = ["assets/*"]
 "platform.windows" = ["ocr_win.ps1"]

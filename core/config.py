@@ -43,6 +43,9 @@ class AgentConfig:
     mouse_max_duration_ms: float = 4000.0
     mouse_steps_per_second: float = 60.0
     intercept_on_start: bool = True
+    inject_backend: str = "sendinput"  # sendinput (default) | interception (manual opt-in)
+    interception_dll_path: str = ""
+    stealth_fallback: bool = False
     ocr_engine: str = "auto"
     ocr_confidence_threshold: float = 0.60
     sample_rate_hz: int = 2
@@ -103,8 +106,13 @@ def _parse_scalar(val: str) -> Any:
             if not inner:
                 return []
             return [item.strip().strip("\"'") for item in inner.split(",")]
-    if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
-        return val[1:-1]
+    if val.startswith('"') and val.endswith('"'):
+        try:
+            return json.loads(val)
+        except json.JSONDecodeError:
+            return val[1:-1]
+    if val.startswith("'") and val.endswith("'"):
+        return val[1:-1].replace("''", "'")
     try:
         return int(val)
     except ValueError:
@@ -197,6 +205,11 @@ def load_config(path: str | Path | None = None) -> AgentConfig:
     )
     cfg.mouse_steps_per_second = max(0.0, float(mouse.get("steps_per_second", cfg.mouse_steps_per_second)))
     cfg.intercept_on_start = bool(inp.get("intercept_on_start", cfg.intercept_on_start))
+    backend = str(inp.get("inject_backend", cfg.inject_backend)).strip().lower()
+    if backend in ("sendinput", "interception", "stealth", "default"):
+        cfg.inject_backend = "interception" if backend == "stealth" else ("sendinput" if backend == "default" else backend)
+    cfg.interception_dll_path = str(inp.get("interception_dll_path", cfg.interception_dll_path))
+    cfg.stealth_fallback = bool(inp.get("stealth_fallback", cfg.stealth_fallback))
     cfg.ocr_engine = str(ocr.get("engine", cfg.ocr_engine))
     thr = float(ocr.get("confidence_threshold", cfg.ocr_confidence_threshold))
     cfg.ocr_confidence_threshold = thr / 100.0 if thr > 1.0 else thr
@@ -263,7 +276,12 @@ def config_to_dict(cfg: AgentConfig) -> dict[str, Any]:
             "buffer_height": cfg.buffer_height,
             "kinematics_autosave": cfg.kinematics_autosave,
         },
-        "input": {"intercept_on_start": cfg.intercept_on_start},
+        "input": {
+            "intercept_on_start": cfg.intercept_on_start,
+            "inject_backend": cfg.inject_backend,
+            "interception_dll_path": cfg.interception_dll_path,
+            "stealth_fallback": cfg.stealth_fallback,
+        },
         "mouse": {
             "motion_mode": cfg.mouse_motion_mode,
             "speed_px_per_sec": cfg.mouse_speed_px_per_sec,

@@ -32,13 +32,21 @@ class DxgiCapture:
         self._running = False
         self._last_error: str | None = None
 
+    def backend_name(self) -> str:
+        return "dxgi_duplication"
+
     @staticmethod
     def available() -> dict[str, Any]:
         try:
             import dxcam  # type: ignore  # noqa: F401
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "status": "unavailable", "error": f"dxcam import failed: {type(exc).__name__}: {exc}"}
-        return {"ok": True, "status": "available"}
+            return {
+                "ok": False,
+                "status": "unavailable",
+                "backend": "dxgi_duplication",
+                "error": f"dxcam import failed: {type(exc).__name__}: {exc}",
+            }
+        return {"ok": True, "status": "available", "backend": "dxgi_duplication"}
 
     def start(self, fps: int = 15) -> tuple[bool, str | None]:
         if self._running:
