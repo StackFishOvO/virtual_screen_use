@@ -95,8 +95,9 @@ Windows 版本在平台层支持两种显示目标。**2026-12-30 显示后端�
 
 ### 2.4 手机蓝牙 HID（heavy 模式，实验性）
 
-- 2026-12-31 起增加 heavy 模式的外部 Android 手机方案：Android 手机运行 GhostHID fork（`android/ghost-hid/`，Android 9+，不依赖 GMS），由 PC 端隐藏的 Python/ADB 控制模块驱动，手机以标准蓝牙 HID 键盘/鼠标连接目标电脑；目标电脑不需要安装输入代理。
-- 手机端保留前台 `HidService`，新增 `AmbientActivity` 防烧屏常亮界面（`Settings → Open Anti-Burn-In Always-On Screen` 或 ADB 进入）以及 `move` / `move_path` / `button` ADB 命令；`keepScreenAwake` 现在默认开启。
+- 2026-12-31 起增加 heavy 模式的外部 Android 手机方案：Android 手机运行独立上游项目 [GhostHID](https://github.com/ShubhamJ010/ghost-hid)（MIT，Android 9+，不依赖 GMS），由 PC 端隐藏的 Python/ADB 控制模块驱动，手机以标准蓝牙 HID 键盘/鼠标连接目标电脑；目标电脑不需要安装输入代理。
+- 本仓库不再复制 GhostHID 源码：`android/ghost-hid/README.md` 只是上游仓库引导，vinput 自己的手机端改动保存在 `android/ghost-hid-vinput.patch`。构建脚本在 `build/ghost-hid-src` 中从 GitHub 拉取固定上游提交并应用该补丁；源码目录不进入 Git。
+- 手机端保留前台 `HidService`，新增 `AmbientActivity` 防烧屏常亮界面（`Settings → Open Anti-Burn-In Always-On Screen` 或 ADB 进入）以及 `move` / `move_path` / `button` ADB 命令；`keepScreenAwake` 现在默认开启。`scripts/build_windows.ps1` 默认还会在拉取/打补丁后构建 debug APK 并输出到 `dist/ghost-hid-debug.apk`；没有 Android 工具链时可加 `-SkipAndroid`。
 - PC 控制模块为 `platform/windows/_477b871375f81027.py`（按文件路径加载）；当前未接入 daemon/MCP/`InputBackend`。手机上只进行过模拟器验证（HID profile 注册、ADB 命令、防烧屏界面）；Pixel 9 真机配对与真实 HID 报文尚未验收。
 
 ## 3. 单元测试与实机验证

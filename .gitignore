@@ -41,4 +41,3 @@ desktop.ini
 *.png
 !tests/fixtures/*.png
 !entrypoints/gui/assets/*.png
-!android/ghost-hid/docs/images/*.png

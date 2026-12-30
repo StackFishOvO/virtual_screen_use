@@ -25,6 +25,8 @@ case "${OS_NAME}" in
         powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${PS_SCRIPT}"
         ;;
     *)
+        echo "[build] Fetching pinned GhostHID source from GitHub..."
+        python3 "${SCRIPT_DIR}/fetch_ghost_hid.py"
         # Syntax-check the platform-independent Python core
         echo "[build] Checking Python core modules..."
         python3 -m py_compile \

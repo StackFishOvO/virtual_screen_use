@@ -3,7 +3,10 @@ param(
     [string]$PythonExe = $env:VINPUT_PYTHON,
     [string]$NpmExe = "npm.cmd",
     [string]$DistDir = "",
-    [switch]$NoBuildIsolation
+    [string]$AndroidSdk = "",
+    [string]$JavaHome = "",
+    [switch]$NoBuildIsolation,
+    [switch]$SkipAndroid
 )
 
 $ErrorActionPreference = "Stop"
@@ -40,6 +43,39 @@ if (-not (Test-Python $PythonExe)) {
 
 if (-not $PythonExe) {
     throw "No Python >= 3.10 found. Pass -PythonExe <path> or set VINPUT_PYTHON."
+}
+
+function Resolve-JavaHome {
+    param([string]$Requested)
+    $candidates = @()
+    if ($Requested) { $candidates += $Requested }
+    $programFilesX86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+    $programFiles = [Environment]::GetEnvironmentVariable("ProgramFiles")
+    if ($programFilesX86) { $candidates += (Join-Path $programFilesX86 "Android_studio\jbr") }
+    if ($programFiles) { $candidates += (Join-Path $programFiles "Android\Android Studio\jbr") }
+    if ($env:LOCALAPPDATA) { $candidates += (Join-Path $env:LOCALAPPDATA "Programs\Android Studio\jbr") }
+    if ($env:JAVA_HOME) { $candidates += $env:JAVA_HOME }
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath (Join-Path $candidate "bin\java.exe"))) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
+function Resolve-AndroidSdk {
+    param([string]$Requested)
+    $candidates = @()
+    if ($Requested) { $candidates += $Requested }
+    if ($env:ANDROID_HOME) { $candidates += $env:ANDROID_HOME }
+    if ($env:ANDROID_SDK_ROOT) { $candidates += $env:ANDROID_SDK_ROOT }
+    if ($env:LOCALAPPDATA) { $candidates += (Join-Path $env:LOCALAPPDATA "Android\Sdk") }
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+            return $candidate
+        }
+    }
+    return $null
 }
 
 $npmCmd = Get-Command $NpmExe -ErrorAction SilentlyContinue
@@ -106,6 +142,60 @@ if (Test-Path $nodePkg) {
     }
 } else {
     Write-Host "[build] sdk/node/package.json not found; skipping Node.js package."
+}
+
+$fetchScript = Join-Path $RepoRoot "scripts\fetch_ghost_hid.py"
+if (-not (Test-Path -LiteralPath $fetchScript)) {
+    throw "GhostHID fetch helper not found: $fetchScript"
+}
+$GhostHidSource = Join-Path $RepoRoot "build\ghost-hid-src"
+Write-Host "[build] Fetching pinned GhostHID source from GitHub..."
+& $PythonExe $fetchScript --dest $GhostHidSource
+if ($LASTEXITCODE -ne 0) { throw "GhostHID source download/patch failed." }
+
+if ($SkipAndroid) {
+    Write-Host "[build] Skipping Android APK build (-SkipAndroid)."
+} else {
+    $resolvedJavaHome = Resolve-JavaHome -Requested $JavaHome
+    if (-not $resolvedJavaHome) {
+        throw "Java not found for Android build. Pass -JavaHome <jdk> or use -SkipAndroid."
+    }
+    $resolvedAndroidSdk = Resolve-AndroidSdk -Requested $AndroidSdk
+    if (-not $resolvedAndroidSdk) {
+        throw "Android SDK not found. Pass -AndroidSdk <sdk> or use -SkipAndroid."
+    }
+    $gradlew = Join-Path $GhostHidSource "gradlew.bat"
+    if (-not (Test-Path -LiteralPath $gradlew)) {
+        throw "GhostHID Gradle wrapper not found: $gradlew"
+    }
+    Write-Host "[build] Java: $resolvedJavaHome"
+    Write-Host "[build] Android SDK: $resolvedAndroidSdk"
+    Write-Host "[build] Building GhostHID debug APK..."
+    $oldJavaHome = $env:JAVA_HOME
+    $oldAndroidHome = $env:ANDROID_HOME
+    $oldAndroidSdkRoot = $env:ANDROID_SDK_ROOT
+    try {
+        $env:JAVA_HOME = $resolvedJavaHome
+        $env:ANDROID_HOME = $resolvedAndroidSdk
+        $env:ANDROID_SDK_ROOT = $resolvedAndroidSdk
+        Push-Location $GhostHidSource
+        try {
+            & $gradlew --no-daemon --console=plain :app:assembleDebug
+            if ($LASTEXITCODE -ne 0) { throw "GhostHID Android build failed." }
+        } finally {
+            Pop-Location
+        }
+    } finally {
+        if ($null -eq $oldJavaHome) { Remove-Item Env:JAVA_HOME -ErrorAction SilentlyContinue } else { $env:JAVA_HOME = $oldJavaHome }
+        if ($null -eq $oldAndroidHome) { Remove-Item Env:ANDROID_HOME -ErrorAction SilentlyContinue } else { $env:ANDROID_HOME = $oldAndroidHome }
+        if ($null -eq $oldAndroidSdkRoot) { Remove-Item Env:ANDROID_SDK_ROOT -ErrorAction SilentlyContinue } else { $env:ANDROID_SDK_ROOT = $oldAndroidSdkRoot }
+    }
+    $apk = Join-Path $GhostHidSource "app\build\outputs\apk\debug\app-debug.apk"
+    if (-not (Test-Path -LiteralPath $apk)) {
+        throw "GhostHID APK was not produced at $apk"
+    }
+    Copy-Item -LiteralPath $apk -Destination (Join-Path $DistDir "ghost-hid-debug.apk") -Force
+    Write-Host "[build] GhostHID APK: $(Join-Path $DistDir 'ghost-hid-debug.apk')"
 }
 
 Write-Host "[build] Artifacts in $DistDir"

@@ -1,0 +1,342 @@
+diff --git a/README.md b/README.md
+index b3fe6a39162bdf02ec35add5680753f18254e3e8..2a43a04429b8c8d22ea6e2104d7e67664476a913 100644
+--- a/README.md
++++ b/README.md
+@@ -22,6 +22,8 @@
+   </a>
+ </p>
+ 
++> **vinput fork note**: This copy is modified for the vinput-agent heavy mode. It adds a default-on keep-awake setting, an `AmbientActivity` anti-burn-in display, and `move` / `move_path` / `button` ADB commands.
++
+ GhostHID turns an Android device into a physical wireless keyboard, mouse, and hardware HID injector. It connects to paired computers over native Android Bluetooth Classic HID without host drivers, companion servers, or background agents on the target computer. The connected PC or Mac identifies the phone as a standard hardware peripheral.
+ 
+ ## Supported host platforms
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 96e6b5cc5a0464a25f76cd031e858bdcb6f22d40..00d0a0d373b4f3ada804011fb91070b51f5fd67b 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -38,6 +38,13 @@
+             </intent-filter>
+         </activity>
+ 
++        <activity
++            android:name=".AmbientActivity"
++            android:exported="false"
++            android:launchMode="singleTask"
++            android:theme="@style/Theme.GhostHid"
++            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
++
+         <!-- Exported only for the ADB shell (uid 2000 holds DUMP); no other app can invoke. -->
+         <service
+             android:name=".service.HidService"
+diff --git a/app/src/main/java/com/sj010/ghid/AmbientActivity.kt b/app/src/main/java/com/sj010/ghid/AmbientActivity.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..1afcfd5a6b0f8676823d3db77a7d7eccd0eb185f
+--- /dev/null
++++ b/app/src/main/java/com/sj010/ghid/AmbientActivity.kt
+@@ -0,0 +1,110 @@
++package com.sj010.ghid
++
++import android.os.Build
++import android.os.Bundle
++import android.os.SystemClock
++import android.view.WindowManager
++import android.widget.Toast
++import androidx.activity.ComponentActivity
++import androidx.activity.compose.setContent
++import androidx.compose.foundation.Canvas
++import androidx.compose.foundation.background
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableLongStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.geometry.Offset
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.unit.dp
++import androidx.core.view.WindowCompat
++import androidx.core.view.WindowInsetsCompat
++import androidx.core.view.WindowInsetsControllerCompat
++import kotlinx.coroutines.delay
++import kotlin.math.sin
++
++/**
++ * A deliberately sparse, always-on screen for long-running HID sessions.
++ *
++ * The screen is black (OLED-safe), system bars are hidden, and a very dim point
++ * slowly travels across the panel so that no fixed pixel is driven continuously.
++ * Tap anywhere to leave this screen; the HID foreground service keeps running.
++ */
++class AmbientActivity : ComponentActivity() {
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++        WindowCompat.setDecorFitsSystemWindows(window, false)
++
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
++            window.attributes = window.attributes.apply {
++                layoutInDisplayCutoutMode =
++                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
++            }
++        }
++
++        WindowInsetsControllerCompat(window, window.decorView).apply {
++            systemBarsBehavior =
++                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
++            hide(WindowInsetsCompat.Type.systemBars())
++        }
++
++        Toast.makeText(this, "Anti-burn-in mode: tap to leave", Toast.LENGTH_SHORT).show()
++
++        setContent {
++            AmbientBurnInScreen(onExit = { finish() })
++        }
++    }
++
++    override fun onWindowFocusChanged(hasFocus: Boolean) {
++        super.onWindowFocusChanged(hasFocus)
++        if (hasFocus) {
++            WindowInsetsControllerCompat(window, window.decorView).apply {
++                systemBarsBehavior =
++                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
++                hide(WindowInsetsCompat.Type.systemBars())
++            }
++        }
++    }
++}
++
++@Composable
++private fun AmbientBurnInScreen(onExit: () -> Unit) {
++    var elapsedMs by remember { mutableLongStateOf(0L) }
++    LaunchedEffect(Unit) {
++        val startedAt = SystemClock.uptimeMillis()
++        while (true) {
++            elapsedMs = SystemClock.uptimeMillis() - startedAt
++            delay(60L)
++        }
++    }
++
++    Canvas(
++        modifier = Modifier
++            .fillMaxSize()
++            .background(Color.Black)
++            .clickable(onClick = onExit)
++    ) {
++        val seconds = elapsedMs / 1000f
++        val center = Offset(
++            x = size.width * (0.5f + 0.34f * sin(seconds * 0.31f)),
++            y = size.height * (0.5f + 0.34f * sin(seconds * 0.23f + 1.3f))
++        )
++        // Keep the moving marker extremely dim: enough to see, far below the
++        // brightness that would age an OLED panel at one location.
++        drawCircle(
++            color = Color(0xFF1C1C1C),
++            radius = 7.dp.toPx(),
++            center = center
++        )
++        drawCircle(
++            color = Color(0xFF0B0B0B),
++            radius = 44.dp.toPx(),
++            center = center
++        )
++    }
++}
+diff --git a/app/src/main/java/com/sj010/ghid/MainActivity.kt b/app/src/main/java/com/sj010/ghid/MainActivity.kt
+index 102d505f2e767f80786ebbdcc5feaf20aacd582b..d0d9d840cfe3e756d43c9420715cb23e7d8e1427 100644
+--- a/app/src/main/java/com/sj010/ghid/MainActivity.kt
++++ b/app/src/main/java/com/sj010/ghid/MainActivity.kt
+@@ -50,6 +50,7 @@ import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.draw.alpha
+ import androidx.compose.ui.platform.LocalConfiguration
++import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.ui.unit.sp
+ import androidx.core.content.ContextCompat
+ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+@@ -118,6 +119,11 @@ class MainActivity : ComponentActivity() {
+             requestRequiredPermissions()
+         }
+ 
++        if (intent?.getBooleanExtra(EXTRA_OPEN_AMBIENT, false) == true) {
++            intent.removeExtra(EXTRA_OPEN_AMBIENT)
++            startActivity(Intent(this, AmbientActivity::class.java))
++        }
++
+         setContent {
+             val settings by GhostHidApp.instance.settingsRepository.settings.collectAsState()
+ 
+@@ -174,6 +180,10 @@ class MainActivity : ComponentActivity() {
+         if (intent.getBooleanExtra(HidService.EXTRA_OPEN_DASHBOARD, false)) {
+             openDashboardRequests++
+         }
++        if (intent.getBooleanExtra(EXTRA_OPEN_AMBIENT, false)) {
++            intent.removeExtra(EXTRA_OPEN_AMBIENT)
++            startActivity(Intent(this, AmbientActivity::class.java))
++        }
+     }
+ 
+     private fun quitApp() {
+@@ -292,11 +302,13 @@ class MainActivity : ComponentActivity() {
+ 
+     companion object {
+         var volumeKeyHandler: ((isUp: Boolean, repeatCount: Int) -> Unit)? = null
++        const val EXTRA_OPEN_AMBIENT = "open_ambient"
+     }
+ }
+ 
+ @Composable
+ fun MainAppScaffold(service: HidService?, onQuit: () -> Unit = {}, dashboardRequests: Int = 0) {
++    val context = LocalContext.current
+     var currentScreen by remember { mutableStateOf(Screen.Dashboard) }
+ 
+     // POC: interactive mode is an overlay on the dashboard, not a screen of its own.
+@@ -381,7 +393,12 @@ fun MainAppScaffold(service: HidService?, onQuit: () -> Unit = {}, dashboardRequ
+                         }
+                         Screen.Combos -> ComboStudioScreen(service = service)
+                         Screen.Trackpad -> TrackpadScreen(service = service)
+-                        Screen.Settings -> SettingsScreen(onBack = { currentScreen = Screen.Dashboard })
++                        Screen.Settings -> SettingsScreen(
++                            onBack = { currentScreen = Screen.Dashboard },
++                            onOpenAmbient = {
++                                context.startActivity(Intent(context, AmbientActivity::class.java))
++                            }
++                        )
+                     }
+                 }
+             }
+diff --git a/app/src/main/java/com/sj010/ghid/domain/model/AppSettings.kt b/app/src/main/java/com/sj010/ghid/domain/model/AppSettings.kt
+index e33ba8d2ea4982992cad4307fedc96df66908ec0..58cfeb82b9fa0874b11e87f153eccbee4d89361c 100644
+--- a/app/src/main/java/com/sj010/ghid/domain/model/AppSettings.kt
++++ b/app/src/main/java/com/sj010/ghid/domain/model/AppSettings.kt
+@@ -111,7 +111,7 @@ data class AppSettings(
+     // 4. Display & System Appearance
+     @SerialName("ui_theme_mode") val themeMode: ThemeMode = ThemeMode.SYSTEM,
+     @SerialName("ui_dynamic_color") val dynamicColor: Boolean = true,
+-    @SerialName("ui_keep_screen_awake") val keepScreenAwake: Boolean = false,
++    @SerialName("ui_keep_screen_awake") val keepScreenAwake: Boolean = true,
+     @SerialName("ui_high_refresh_rate") val highRefreshRate: Boolean = true,
+ 
+     // 5. Quick Send & Deck
+diff --git a/app/src/main/java/com/sj010/ghid/service/HidService.kt b/app/src/main/java/com/sj010/ghid/service/HidService.kt
+index a89a2a6978ff5d737c4da6e9580aacfe00f66ea0..0358dc4c4b07b60a76100b11b5eeb7fb9adbc196 100644
+--- a/app/src/main/java/com/sj010/ghid/service/HidService.kt
++++ b/app/src/main/java/com/sj010/ghid/service/HidService.kt
+@@ -191,6 +191,7 @@ class HidService : Service() {
+         private const val CLICK_GAP_MS = 90L
+         private const val WHEEL_SETTLE_MS = 14L
+         private const val MOVE_CHUNK_GAP_MS = 6L
++        private const val MAX_MOUSE_PATH_POINTS = 2048
+         private const val TARGET_SWITCH_SETTLE_MS = 350L
+ 
+         private val HID_DESCRIPTOR = byteArrayOf(
+@@ -973,6 +974,36 @@ class HidService : Service() {
+         }
+     }
+ 
++    /**
++     * Sends a sequence of relative pointer deltas in order, with a small
++     * inter-step delay so the host sees a smooth path instead of a single jump.
++     * Intended for the Python-side controller; kept bounded to avoid queueing
++     * arbitrary amounts of work from one broadcast.
++     */
++    fun sendMousePath(deltas: List<Pair<Int, Int>>, intervalMs: Long = 6L) {
++        if (deltas.isEmpty() || hidDevice == null || targetDevice == null) return
++        val bounded = deltas.take(MAX_MOUSE_PATH_POINTS)
++        val gap = intervalMs.coerceIn(0L, 50L)
++        runOnPointerThread {
++            for ((dx, dy) in bounded) {
++                emitMove(dx, dy)
++                if (gap > 0 && (dx != 0 || dy != 0)) sleep(gap)
++            }
++        }
++    }
++
++    private fun parseMousePath(raw: String): List<Pair<Int, Int>> {
++        return raw.split(';')
++            .mapNotNull { entry ->
++                val parts = entry.trim().split(',')
++                if (parts.size != 2) return@mapNotNull null
++                val dx = parts[0].trim().toIntOrNull()
++                val dy = parts[1].trim().toIntOrNull()
++                if (dx == null || dy == null) null else dx to dy
++            }
++            .take(MAX_MOUSE_PATH_POINTS)
++    }
++
+     /** CLI and combo entry point. Tokens stay in sync with the Go grammar. */
+     fun sendMouse(action: String?) {
+         val normalized = action?.trim()?.lowercase(Locale.ROOT).orEmpty()
+@@ -1375,6 +1406,27 @@ class HidService : Service() {
+                 sendMouseButton(button, effectiveCount)
+             }
+             "mouse".equals(cmd, ignoreCase = true) -> sendMouse(intent.getStringExtra("action"))
++            "move".equals(cmd, ignoreCase = true) -> {
++                sendMouseMove(
++                    dx = intent.getIntExtra("dx", 0),
++                    dy = intent.getIntExtra("dy", 0),
++                    wheel = intent.getIntExtra("wheel", 0)
++                )
++            }
++            "move_path".equals(cmd, ignoreCase = true) -> {
++                val rawPath = intent.getStringExtra("path")
++                val intervalMs = intent.getLongExtra("interval_ms", 6L)
++                if (!rawPath.isNullOrBlank()) {
++                    val deltas = parseMousePath(rawPath)
++                    if (deltas.isNotEmpty()) sendMousePath(deltas, intervalMs)
++                }
++            }
++            "button".equals(cmd, ignoreCase = true) -> {
++                val button = intent.getStringExtra("button")
++                    ?.let { MouseButton.fromToken(it) }
++                    ?: MouseButton.LEFT
++                setMouseButton(button, intent.getBooleanExtra("down", true))
++            }
+             "connect".equals(cmd, ignoreCase = true) -> connectTarget(intent.getStringExtra("address"))
+             "disconnect".equals(cmd, ignoreCase = true) -> disconnectTarget()
+             "unpair".equals(cmd, ignoreCase = true) -> unpairTarget(intent.getStringExtra("address"))
+diff --git a/app/src/main/java/com/sj010/ghid/ui/settings/SettingsScreen.kt b/app/src/main/java/com/sj010/ghid/ui/settings/SettingsScreen.kt
+index aa766419a99b5712bbcad6020e2f5f9ad0763be4..29e5b612a00286f17a5ca078b623facf099e0b4e 100644
+--- a/app/src/main/java/com/sj010/ghid/ui/settings/SettingsScreen.kt
++++ b/app/src/main/java/com/sj010/ghid/ui/settings/SettingsScreen.kt
+@@ -120,7 +120,8 @@ import kotlin.math.roundToInt
+ @Composable
+ fun SettingsScreen(
+     onBack: () -> Unit,
+-    modifier: Modifier = Modifier
++    modifier: Modifier = Modifier,
++    onOpenAmbient: () -> Unit = {}
+ ) {
+     val repository = GhostHidApp.instance.settingsRepository
+     val settings by repository.settings.collectAsState()
+@@ -698,7 +699,7 @@ fun SettingsScreen(
+                         // Keep Screen Awake
+                         ExpressiveSwitchSetting(
+                             title = "Keep Screen Awake",
+-                            description = "Keep screen on while app is open. Turn off to let screen sleep per Android display settings.",
++                            description = "Keep the screen on while the app is open (on by default for long HID sessions).",
+                             checked = settings.keepScreenAwake,
+                             accentColor = mintAccent,
+                             onCheckedChange = { checked ->
+@@ -706,6 +707,18 @@ fun SettingsScreen(
+                             }
+                         )
+ 
++                        Text(
++                            text = "Long HID sessions: open a black, always-on screen with a slowly moving dim marker. Tap the screen to return to the app.",
++                            style = MaterialTheme.typography.bodySmall,
++                            color = MaterialTheme.colorScheme.onSurfaceVariant
++                        )
++                        FilledTonalButton(
++                            onClick = onOpenAmbient,
++                            modifier = Modifier.fillMaxWidth()
++                        ) {
++                            Text("Open Anti-Burn-In Always-On Screen")
++                        }
++
+                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+ 
+                         // 120Hz High Refresh Rate
