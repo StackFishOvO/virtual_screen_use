@@ -93,6 +93,12 @@ Windows 版本在平台层支持两种显示目标。**2026-12-30 显示后端�
 | 虚拟键鼠（HVCI 推荐） | **LizardByte `libvirtualhid`** | UMDF2 + Microsoft **VHF** (`v1.x` / `.msi`) | 官方提供微软生产签名 `.msi`，原生兼容 **Win11 HVCI** | 核心开源；Windows 驱动路径需购买 Virtual HID Driver 授权（年付/买断） | 后续可扩展为独立 `vhf` 后端接入 `InputBackend` |
 | 虚拟键鼠（非 HVCI / VM） | **`oblita/Interception`** | `v1.0.1`（`interception.dll` C ABI） | 含早年数字签名，**不兼容 Win11 HVCI**（需关闭内存完整性） | 免费开源（GPL/LGPL） | 适合 Win11 虚拟机或已关闭内存完整性的测试环境 |
 
+### 2.4 手机蓝牙 HID（heavy 模式，实验性）
+
+- 2026-12-31 起增加 heavy 模式的外部 Android 手机方案：Android 手机运行 GhostHID fork（`android/ghost-hid/`，Android 9+，不依赖 GMS），由 PC 端隐藏的 Python/ADB 控制模块驱动，手机以标准蓝牙 HID 键盘/鼠标连接目标电脑；目标电脑不需要安装输入代理。
+- 手机端保留前台 `HidService`，新增 `AmbientActivity` 防烧屏常亮界面（`Settings → Open Anti-Burn-In Always-On Screen` 或 ADB 进入）以及 `move` / `move_path` / `button` ADB 命令；`keepScreenAwake` 现在默认开启。
+- PC 控制模块为 `platform/windows/_477b871375f81027.py`（按文件路径加载）；当前未接入 daemon/MCP/`InputBackend`。手机上只进行过模拟器验证（HID profile 注册、ADB 命令、防烧屏界面）；Pixel 9 真机配对与真实 HID 报文尚未验收。
+
 ## 3. 单元测试与实机验证
 
 ```powershell
