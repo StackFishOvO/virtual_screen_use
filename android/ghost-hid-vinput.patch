@@ -1,5 +1,5 @@
 diff --git a/README.md b/README.md
-index b3fe6a39162bdf02ec35add5680753f18254e3e8..2a43a04429b8c8d22ea6e2104d7e67664476a913 100644
+index b3fe6a3..2a43a04 100644
 --- a/README.md
 +++ b/README.md
 @@ -22,6 +22,8 @@
@@ -12,10 +12,10 @@ index b3fe6a39162bdf02ec35add5680753f18254e3e8..2a43a04429b8c8d22ea6e2104d7e6766
  
  ## Supported host platforms
 diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
-index 96e6b5cc5a0464a25f76cd031e858bdcb6f22d40..00d0a0d373b4f3ada804011fb91070b51f5fd67b 100644
+index 96e6b5c..cd35b07 100644
 --- a/app/src/main/AndroidManifest.xml
 +++ b/app/src/main/AndroidManifest.xml
-@@ -38,6 +38,13 @@
+@@ -38,6 +38,23 @@
              </intent-filter>
          </activity>
  
@@ -26,43 +26,35 @@ index 96e6b5cc5a0464a25f76cd031e858bdcb6f22d40..00d0a0d373b4f3ada804011fb91070b5
 +            android:theme="@style/Theme.GhostHid"
 +            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
 +
++        <service
++            android:name=".HidDreamService"
++            android:exported="true"
++            android:label="vinput Screensaver"
++            android:permission="android.permission.BIND_DREAM_SERVICE">
++            <intent-filter>
++                <action android:name="android.service.dreams.DreamService" />
++            </intent-filter>
++        </service>
++
          <!-- Exported only for the ADB shell (uid 2000 holds DUMP); no other app can invoke. -->
          <service
              android:name=".service.HidService"
 diff --git a/app/src/main/java/com/sj010/ghid/AmbientActivity.kt b/app/src/main/java/com/sj010/ghid/AmbientActivity.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..1afcfd5a6b0f8676823d3db77a7d7eccd0eb185f
+index 0000000..89582fb
 --- /dev/null
 +++ b/app/src/main/java/com/sj010/ghid/AmbientActivity.kt
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,58 @@
 +package com.sj010.ghid
 +
 +import android.os.Build
 +import android.os.Bundle
-+import android.os.SystemClock
 +import android.view.WindowManager
 +import android.widget.Toast
 +import androidx.activity.ComponentActivity
-+import androidx.activity.compose.setContent
-+import androidx.compose.foundation.Canvas
-+import androidx.compose.foundation.background
-+import androidx.compose.foundation.clickable
-+import androidx.compose.foundation.layout.fillMaxSize
-+import androidx.compose.runtime.Composable
-+import androidx.compose.runtime.LaunchedEffect
-+import androidx.compose.runtime.getValue
-+import androidx.compose.runtime.mutableLongStateOf
-+import androidx.compose.runtime.remember
-+import androidx.compose.runtime.setValue
-+import androidx.compose.ui.Modifier
-+import androidx.compose.ui.geometry.Offset
-+import androidx.compose.ui.graphics.Color
-+import androidx.compose.ui.unit.dp
 +import androidx.core.view.WindowCompat
 +import androidx.core.view.WindowInsetsCompat
 +import androidx.core.view.WindowInsetsControllerCompat
-+import kotlinx.coroutines.delay
-+import kotlin.math.sin
 +
 +/**
 + * A deliberately sparse, always-on screen for long-running HID sessions.
@@ -70,6 +62,9 @@ index 0000000000000000000000000000000000000000..1afcfd5a6b0f8676823d3db77a7d7ecc
 + * The screen is black (OLED-safe), system bars are hidden, and a very dim point
 + * slowly travels across the panel so that no fixed pixel is driven continuously.
 + * Tap anywhere to leave this screen; the HID foreground service keeps running.
++ *
++ * This activity is a manual preview for [HidDreamService], which lets Android show
++ * the same anti-burn-in surface as a system screen saver.
 + */
 +class AmbientActivity : ComponentActivity() {
 +    override fun onCreate(savedInstanceState: Bundle?) {
@@ -92,9 +87,9 @@ index 0000000000000000000000000000000000000000..1afcfd5a6b0f8676823d3db77a7d7ecc
 +
 +        Toast.makeText(this, "Anti-burn-in mode: tap to leave", Toast.LENGTH_SHORT).show()
 +
-+        setContent {
-+            AmbientBurnInScreen(onExit = { finish() })
-+        }
++        setContentView(BurnInView(this).apply {
++            setOnClickListener { finish() }
++        })
 +    }
 +
 +    override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -108,48 +103,135 @@ index 0000000000000000000000000000000000000000..1afcfd5a6b0f8676823d3db77a7d7ecc
 +        }
 +    }
 +}
+diff --git a/app/src/main/java/com/sj010/ghid/BurnInView.kt b/app/src/main/java/com/sj010/ghid/BurnInView.kt
+new file mode 100644
+index 0000000..dfa2f05
+--- /dev/null
++++ b/app/src/main/java/com/sj010/ghid/BurnInView.kt
+@@ -0,0 +1,65 @@
++package com.sj010.ghid
 +
-+@Composable
-+private fun AmbientBurnInScreen(onExit: () -> Unit) {
-+    var elapsedMs by remember { mutableLongStateOf(0L) }
-+    LaunchedEffect(Unit) {
-+        val startedAt = SystemClock.uptimeMillis()
-+        while (true) {
-+            elapsedMs = SystemClock.uptimeMillis() - startedAt
-+            delay(60L)
++import android.content.Context
++import android.graphics.Canvas
++import android.graphics.Color
++import android.graphics.Paint
++import android.os.SystemClock
++import android.util.AttributeSet
++import android.view.View
++import kotlin.math.sin
++
++/**
++ * A black screen with a slow, very dim moving marker for long-running HID sessions.
++ *
++ * Built as a plain View so the same anti-burn-in surface can be hosted by both
++ * [AmbientActivity] (manual preview) and the system [HidDreamService].
++ */
++class BurnInView @JvmOverloads constructor(
++    context: Context,
++    attrs: AttributeSet? = null,
++) : View(context, attrs) {
++
++    private val density = resources.displayMetrics.density
++    private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++        color = Color.rgb(11, 11, 11)
++        style = Paint.Style.FILL
++    }
++    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++        color = Color.rgb(28, 28, 28)
++        style = Paint.Style.FILL
++    }
++    private var startedAt = SystemClock.uptimeMillis()
++    private val frame = object : Runnable {
++        override fun run() {
++            invalidate()
++            postOnAnimation(this)
 +        }
 +    }
 +
-+    Canvas(
-+        modifier = Modifier
-+            .fillMaxSize()
-+            .background(Color.Black)
-+            .clickable(onClick = onExit)
-+    ) {
-+        val seconds = elapsedMs / 1000f
-+        val center = Offset(
-+            x = size.width * (0.5f + 0.34f * sin(seconds * 0.31f)),
-+            y = size.height * (0.5f + 0.34f * sin(seconds * 0.23f + 1.3f))
-+        )
++    init {
++        setBackgroundColor(Color.BLACK)
++    }
++
++    override fun onAttachedToWindow() {
++        super.onAttachedToWindow()
++        startedAt = SystemClock.uptimeMillis()
++        postOnAnimation(frame)
++    }
++
++    override fun onDetachedFromWindow() {
++        removeCallbacks(frame)
++        super.onDetachedFromWindow()
++    }
++
++    override fun onDraw(canvas: Canvas) {
++        super.onDraw(canvas)
++        val seconds = (SystemClock.uptimeMillis() - startedAt) / 1000f
++        val centerX = width * (0.5f + 0.34f * sin(seconds * 0.31f))
++        val centerY = height * (0.5f + 0.34f * sin(seconds * 0.23f + 1.3f))
 +        // Keep the moving marker extremely dim: enough to see, far below the
 +        // brightness that would age an OLED panel at one location.
-+        drawCircle(
-+            color = Color(0xFF1C1C1C),
-+            radius = 7.dp.toPx(),
-+            center = center
-+        )
-+        drawCircle(
-+            color = Color(0xFF0B0B0B),
-+            radius = 44.dp.toPx(),
-+            center = center
-+        )
++        canvas.drawCircle(centerX, centerY, 44f * density, haloPaint)
++        canvas.drawCircle(centerX, centerY, 7f * density, dotPaint)
++    }
++}
+diff --git a/app/src/main/java/com/sj010/ghid/HidDreamService.kt b/app/src/main/java/com/sj010/ghid/HidDreamService.kt
+new file mode 100644
+index 0000000..c789e76
+--- /dev/null
++++ b/app/src/main/java/com/sj010/ghid/HidDreamService.kt
+@@ -0,0 +1,39 @@
++package com.sj010.ghid
++
++import android.content.Intent
++import android.service.dreams.DreamService
++import android.view.WindowManager
++import androidx.core.content.ContextCompat
++import com.sj010.ghid.service.HidService
++
++/**
++ * System screen saver for unattended HID sessions.
++ *
++ * It shows the same anti-burn-in surface as [AmbientActivity], keeps the display
++ * awake, and makes sure the HID foreground service is running. The DreamService is
++ * deliberately non-interactive: the system dismisses it on the first touch.
++ */
++class HidDreamService : DreamService() {
++
++    override fun onAttachedToWindow() {
++        super.onAttachedToWindow()
++        isFullscreen = true
++        setContentView(BurnInView(this))
++        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++    }
++
++    override fun onDreamingStarted() {
++        super.onDreamingStarted()
++        if (HidService.instance == null) {
++            try {
++                ContextCompat.startForegroundService(
++                    this,
++                    Intent(this, HidService::class.java),
++                )
++            } catch (_: Exception) {
++                // The service is normally already running from BOOT_COMPLETED or
++                // MainActivity. If Android denies this start, keep the screen saver.
++            }
++        }
 +    }
 +}
 diff --git a/app/src/main/java/com/sj010/ghid/MainActivity.kt b/app/src/main/java/com/sj010/ghid/MainActivity.kt
-index 102d505f2e767f80786ebbdcc5feaf20aacd582b..d0d9d840cfe3e756d43c9420715cb23e7d8e1427 100644
+index 102d505..1601253 100644
 --- a/app/src/main/java/com/sj010/ghid/MainActivity.kt
 +++ b/app/src/main/java/com/sj010/ghid/MainActivity.kt
-@@ -50,6 +50,7 @@ import androidx.compose.runtime.setValue
+@@ -14,6 +14,7 @@ import android.os.Handler
+ import android.os.IBinder
+ import android.os.Looper
+ import android.os.Process
++import android.provider.Settings
+ import android.view.KeyEvent
+ import android.view.WindowManager
+ import androidx.activity.ComponentActivity
+@@ -50,6 +51,7 @@ import androidx.compose.runtime.setValue
  import androidx.compose.ui.Modifier
  import androidx.compose.ui.draw.alpha
  import androidx.compose.ui.platform.LocalConfiguration
@@ -157,7 +239,7 @@ index 102d505f2e767f80786ebbdcc5feaf20aacd582b..d0d9d840cfe3e756d43c9420715cb23e
  import androidx.compose.ui.unit.sp
  import androidx.core.content.ContextCompat
  import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
-@@ -118,6 +119,11 @@ class MainActivity : ComponentActivity() {
+@@ -118,6 +120,11 @@ class MainActivity : ComponentActivity() {
              requestRequiredPermissions()
          }
  
@@ -169,7 +251,7 @@ index 102d505f2e767f80786ebbdcc5feaf20aacd582b..d0d9d840cfe3e756d43c9420715cb23e
          setContent {
              val settings by GhostHidApp.instance.settingsRepository.settings.collectAsState()
  
-@@ -174,6 +180,10 @@ class MainActivity : ComponentActivity() {
+@@ -174,6 +181,10 @@ class MainActivity : ComponentActivity() {
          if (intent.getBooleanExtra(HidService.EXTRA_OPEN_DASHBOARD, false)) {
              openDashboardRequests++
          }
@@ -180,7 +262,7 @@ index 102d505f2e767f80786ebbdcc5feaf20aacd582b..d0d9d840cfe3e756d43c9420715cb23e
      }
  
      private fun quitApp() {
-@@ -292,11 +302,13 @@ class MainActivity : ComponentActivity() {
+@@ -292,11 +303,13 @@ class MainActivity : ComponentActivity() {
  
      companion object {
          var volumeKeyHandler: ((isUp: Boolean, repeatCount: Int) -> Unit)? = null
@@ -194,7 +276,7 @@ index 102d505f2e767f80786ebbdcc5feaf20aacd582b..d0d9d840cfe3e756d43c9420715cb23e
      var currentScreen by remember { mutableStateOf(Screen.Dashboard) }
  
      // POC: interactive mode is an overlay on the dashboard, not a screen of its own.
-@@ -381,7 +393,12 @@ fun MainAppScaffold(service: HidService?, onQuit: () -> Unit = {}, dashboardRequ
+@@ -381,7 +394,22 @@ fun MainAppScaffold(service: HidService?, onQuit: () -> Unit = {}, dashboardRequ
                          }
                          Screen.Combos -> ComboStudioScreen(service = service)
                          Screen.Trackpad -> TrackpadScreen(service = service)
@@ -203,13 +285,23 @@ index 102d505f2e767f80786ebbdcc5feaf20aacd582b..d0d9d840cfe3e756d43c9420715cb23e
 +                            onBack = { currentScreen = Screen.Dashboard },
 +                            onOpenAmbient = {
 +                                context.startActivity(Intent(context, AmbientActivity::class.java))
++                            },
++                            onOpenDreamSettings = {
++                                try {
++                                    context.startActivity(Intent(Settings.ACTION_DREAM_SETTINGS))
++                                } catch (_: Exception) {
++                                    try {
++                                        context.startActivity(Intent(Settings.ACTION_DISPLAY_SETTINGS))
++                                    } catch (_: Exception) {
++                                    }
++                                }
 +                            }
 +                        )
                      }
                  }
              }
 diff --git a/app/src/main/java/com/sj010/ghid/domain/model/AppSettings.kt b/app/src/main/java/com/sj010/ghid/domain/model/AppSettings.kt
-index e33ba8d2ea4982992cad4307fedc96df66908ec0..58cfeb82b9fa0874b11e87f153eccbee4d89361c 100644
+index e33ba8d..58cfeb8 100644
 --- a/app/src/main/java/com/sj010/ghid/domain/model/AppSettings.kt
 +++ b/app/src/main/java/com/sj010/ghid/domain/model/AppSettings.kt
 @@ -111,7 +111,7 @@ data class AppSettings(
@@ -222,7 +314,7 @@ index e33ba8d2ea4982992cad4307fedc96df66908ec0..58cfeb82b9fa0874b11e87f153eccbee
  
      // 5. Quick Send & Deck
 diff --git a/app/src/main/java/com/sj010/ghid/service/HidService.kt b/app/src/main/java/com/sj010/ghid/service/HidService.kt
-index a89a2a6978ff5d737c4da6e9580aacfe00f66ea0..0358dc4c4b07b60a76100b11b5eeb7fb9adbc196 100644
+index a89a2a6..0358dc4 100644
 --- a/app/src/main/java/com/sj010/ghid/service/HidService.kt
 +++ b/app/src/main/java/com/sj010/ghid/service/HidService.kt
 @@ -191,6 +191,7 @@ class HidService : Service() {
@@ -299,20 +391,21 @@ index a89a2a6978ff5d737c4da6e9580aacfe00f66ea0..0358dc4c4b07b60a76100b11b5eeb7fb
              "disconnect".equals(cmd, ignoreCase = true) -> disconnectTarget()
              "unpair".equals(cmd, ignoreCase = true) -> unpairTarget(intent.getStringExtra("address"))
 diff --git a/app/src/main/java/com/sj010/ghid/ui/settings/SettingsScreen.kt b/app/src/main/java/com/sj010/ghid/ui/settings/SettingsScreen.kt
-index aa766419a99b5712bbcad6020e2f5f9ad0763be4..29e5b612a00286f17a5ca078b623facf099e0b4e 100644
+index aa76641..c97265e 100644
 --- a/app/src/main/java/com/sj010/ghid/ui/settings/SettingsScreen.kt
 +++ b/app/src/main/java/com/sj010/ghid/ui/settings/SettingsScreen.kt
-@@ -120,7 +120,8 @@ import kotlin.math.roundToInt
+@@ -120,7 +120,9 @@ import kotlin.math.roundToInt
  @Composable
  fun SettingsScreen(
      onBack: () -> Unit,
 -    modifier: Modifier = Modifier
 +    modifier: Modifier = Modifier,
-+    onOpenAmbient: () -> Unit = {}
++    onOpenAmbient: () -> Unit = {},
++    onOpenDreamSettings: () -> Unit = {}
  ) {
      val repository = GhostHidApp.instance.settingsRepository
      val settings by repository.settings.collectAsState()
-@@ -698,7 +699,7 @@ fun SettingsScreen(
+@@ -698,7 +700,7 @@ fun SettingsScreen(
                          // Keep Screen Awake
                          ExpressiveSwitchSetting(
                              title = "Keep Screen Awake",
@@ -321,12 +414,12 @@ index aa766419a99b5712bbcad6020e2f5f9ad0763be4..29e5b612a00286f17a5ca078b623facf
                              checked = settings.keepScreenAwake,
                              accentColor = mintAccent,
                              onCheckedChange = { checked ->
-@@ -706,6 +707,18 @@ fun SettingsScreen(
+@@ -706,6 +708,25 @@ fun SettingsScreen(
                              }
                          )
  
 +                        Text(
-+                            text = "Long HID sessions: open a black, always-on screen with a slowly moving dim marker. Tap the screen to return to the app.",
++                            text = "Long HID sessions: preview the anti-burn-in screen here. For unattended screen-saver mode, select \"vinput Screensaver\" in the system Screen saver settings and enable it while charging. The HID service keeps running in the background.",
 +                            style = MaterialTheme.typography.bodySmall,
 +                            color = MaterialTheme.colorScheme.onSurfaceVariant
 +                        )
@@ -334,7 +427,14 @@ index aa766419a99b5712bbcad6020e2f5f9ad0763be4..29e5b612a00286f17a5ca078b623facf
 +                            onClick = onOpenAmbient,
 +                            modifier = Modifier.fillMaxWidth()
 +                        ) {
-+                            Text("Open Anti-Burn-In Always-On Screen")
++                            Text("Preview Anti-Burn-In Screen")
++                        }
++                        Spacer(modifier = Modifier.height(8.dp))
++                        FilledTonalButton(
++                            onClick = onOpenDreamSettings,
++                            modifier = Modifier.fillMaxWidth()
++                        ) {
++                            Text("Open System Screen Saver Settings")
 +                        }
 +
                          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))

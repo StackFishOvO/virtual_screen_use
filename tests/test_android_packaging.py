@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import http.client
 import importlib.util
+import io
 import shutil
+import subprocess
 import tempfile
 import unittest
+import unittest.mock
 import zipfile
 from pathlib import Path
 from types import ModuleType
@@ -48,6 +52,9 @@ class TestAndroidSourceDistribution(unittest.TestCase):
     def test_patch_and_build_scripts_reference_github_fetch(self) -> None:
         patch = (REPO_ROOT / "android" / "ghost-hid-vinput.patch").read_text(encoding="utf-8")
         self.assertIn("AmbientActivity.kt", patch)
+        self.assertIn("HidDreamService.kt", patch)
+        self.assertIn("android.service.dreams.DreamService", patch)
+        self.assertIn("BurnInView", patch)
         self.assertIn("move_path", patch)
         self.assertIn("keepScreenAwake", patch)
 
@@ -126,6 +133,39 @@ class TestAndroidSourceDistribution(unittest.TestCase):
             self.assertIn("@echo off", (dest / "gradlew.bat").read_text(encoding="utf-8"))
             self.assertEqual((dest / "vinput.txt").read_text(encoding="utf-8"), "hello\n")
 
+    def test_git_apply_patch_applies_when_source_is_inside_outer_repository(self) -> None:
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("git is required to test nested-repository patch application")
+        module = _load_fetch_module()
+        with tempfile.TemporaryDirectory() as temp_name:
+            temp = Path(temp_name)
+            outer = temp / "outer"
+            outer.mkdir()
+            subprocess.run([git, "init", "-q"], cwd=outer, check=True, capture_output=True, text=True)
+            archive = temp / "ghost-hid.zip"
+            _write_fake_archive(archive)
+            patch = temp / "test.patch"
+            patch.write_text(
+                "diff --git a/vinput.txt b/vinput.txt\n"
+                "new file mode 100644\n"
+                "index 0000000..ce01363\n"
+                "--- /dev/null\n"
+                "+++ b/vinput.txt\n"
+                "@@ -0,0 +1 @@\n"
+                "+hello\n",
+                encoding="utf-8",
+            )
+            dest = outer / "build" / "src"
+            module.fetch_ghost_hid(
+                dest,
+                repo_url="https://example.invalid/ghost-hid",
+                commit="7d45b80",
+                patch_path=patch,
+                archive_path=archive,
+            )
+            self.assertEqual((dest / "vinput.txt").read_text(encoding="utf-8"), "hello\n")
+
     def test_archive_path_traversal_is_rejected(self) -> None:
         module = _load_fetch_module()
         with tempfile.TemporaryDirectory() as temp_name:
@@ -141,6 +181,32 @@ class TestAndroidSourceDistribution(unittest.TestCase):
                     archive_path=archive,
                 )
             self.assertFalse((temp / "escape.txt").exists())
+
+    def test_download_retries_incomplete_read(self) -> None:
+        module = _load_fetch_module()
+        with tempfile.TemporaryDirectory() as temp_name:
+            target = Path(temp_name) / "archive.zip"
+
+            class BrokenResponse:
+                def __enter__(self) -> "BrokenResponse":
+                    return self
+
+                def __exit__(self, *args: object) -> bool:
+                    return False
+
+                def read(self, size: int = -1) -> bytes:
+                    raise http.client.IncompleteRead(b"partial")
+
+            calls = iter([BrokenResponse(), io.BytesIO(b"downloaded zip")])
+            with unittest.mock.patch.object(
+                module.urllib.request,
+                "urlopen",
+                side_effect=lambda *args, **kwargs: next(calls),
+            ) as mocked_urlopen, unittest.mock.patch.object(module.time, "sleep") as sleeper:
+                module._download_archive("https://example.invalid/ghost-hid.zip", target)
+            self.assertEqual(target.read_bytes(), b"downloaded zip")
+            self.assertEqual(mocked_urlopen.call_count, 2)
+            self.assertTrue(sleeper.called)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -62,7 +64,12 @@ def _download_archive(url: str, target: Path) -> None:
                 with target.open("wb") as handle:
                     shutil.copyfileobj(response, handle)
             return
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (
+            http.client.HTTPException,
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+        ) as exc:
             last_error = exc
             if attempt == ARCHIVE_RETRIES:
                 break
@@ -126,7 +133,12 @@ def _source_is_current(dest: Path, marker: dict[str, object]) -> bool:
 
 
 def _run_patch_command(command: list[str], source: Path) -> None:
-    result = subprocess.run(command, cwd=source, capture_output=True, text=True)
+    env = os.environ.copy()
+    # The fetched tree is normally nested inside the vinput git checkout. Stop
+    # git from discovering that outer repository, otherwise git apply treats
+    # the patch paths as repo-root paths and silently skips every file.
+    env["GIT_CEILING_DIRECTORIES"] = str(source.resolve().parent)
+    result = subprocess.run(command, cwd=source, capture_output=True, text=True, env=env)
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
         raise GhostHidFetchError(f"cannot apply GhostHID patch: {detail}")

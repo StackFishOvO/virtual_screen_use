@@ -97,8 +97,8 @@ Windows 版本在平台层支持两种显示目标。**2026-12-30 显示后端�
 
 - 2026-12-31 起增加 heavy 模式的外部 Android 手机方案：Android 手机运行独立上游项目 [GhostHID](https://github.com/ShubhamJ010/ghost-hid)（MIT，Android 9+，不依赖 GMS），由 PC 端隐藏的 Python/ADB 控制模块驱动，手机以标准蓝牙 HID 键盘/鼠标连接目标电脑；目标电脑不需要安装输入代理。
 - 本仓库不再复制 GhostHID 源码：`android/ghost-hid/README.md` 只是上游仓库引导，vinput 自己的手机端改动保存在 `android/ghost-hid-vinput.patch`。构建脚本在 `build/ghost-hid-src` 中从 GitHub 拉取固定上游提交并应用该补丁；源码目录不进入 Git。
-- 手机端保留前台 `HidService`，新增 `AmbientActivity` 防烧屏常亮界面（`Settings → Open Anti-Burn-In Always-On Screen` 或 ADB 进入）以及 `move` / `move_path` / `button` ADB 命令；`keepScreenAwake` 现在默认开启。`scripts/build_windows.ps1` 默认还会在拉取/打补丁后构建 debug APK 并输出到 `dist/ghost-hid-debug.apk`；没有 Android 工具链时可加 `-SkipAndroid`。
-- PC 控制模块为 `platform/windows/_477b871375f81027.py`（按文件路径加载）；当前未接入 daemon/MCP/`InputBackend`。手机上只进行过模拟器验证（HID profile 注册、ADB 命令、防烧屏界面）；Pixel 9 真机配对与真实 HID 报文尚未验收。
+- 手机端以 `HidService` 前台服务维持 HID（无需主界面长期在前台）；新增 `HidDreamService` 系统屏保（`vinput Screensaver`，使用 `BurnInView` 显示防烧屏界面），`AmbientActivity` 保留为手动预览（Settings → Preview Anti-Burn-In Screen / Open System Screen Saver Settings）。另新增 `move` / `move_path` / `button` ADB 命令，`keepScreenAwake` 默认开启。`scripts/build_windows.ps1` 默认还会在拉取/打补丁后构建 debug APK 并输出到 `dist/ghost-hid-debug.apk`；没有 Android 工具链时可加 `-SkipAndroid`。
+- PC 控制模块为 `platform/windows/_477b871375f81027.py`（按文件路径加载）；当前未接入 daemon/MCP/`InputBackend`。已在本机 Pixel 7（Android 16）验证 HID profile 注册、系统屏保预览、自然超时自动触发和强制停止后由 DreamService 拉起 HID 服务；真实蓝牙 HID 配对与真实 HID 报文尚未验收。
 
 ## 3. 单元测试与实机验证
 
@@ -109,7 +109,7 @@ python -m unittest discover -s tests -v
 
 - Windows 适配器使用 mock Win32（`tests/test_windows_platform.py`），覆盖 SendInput 路径、滚轮两个 `_INPUT` 事件与零值拒绝、钩子安装/卸载、截屏 PNG 编码、显示主屏回退、模拟 VDD 创建/镜像副屏布局（物理主屏保持主屏、虚拟屏位于右侧）/永不设主屏/收起与销毁、Windows 复制模式 VDD 克隆目标识别、VDD 管道 UTF-16LE 编码、IME 检测/切换、热键解析、target_pid 前台校验等；`tests/test_mirror_panel.py` 覆盖镜像面板 IPC 响应解包与错误透传；`tests/test_video_stream.py` 覆盖 DXGI 流服务缓冲、关键帧、OCR、窗口切换/输入事件与活动摘要。
 - 跨平台测试覆盖 IPC 角色白名单、dry-run 诚实语义、MCP 工具清单（24 个）、Python/Node SDK、生命周期、看门狗、GUI 面板、Python/Node.js 打包清单与 Windows 构建脚本。
-- 本机最近一次完整测试（加入镜像模式、克隆拓扑、直连视频流和镜像面板视图选项测试后）：**76 项测试中 75 项通过、1 项跳过**（macOS helper/OCR 相关）；Windows OCR 实机路径已单独验证。`_DEVMODEW` / `_MONITORINFOEXW` / `_DISPLAY_DEVICEW` 的 ctypes 尺寸分别核对为 220 / 104 / 840 字节。
+- 本机最近一次完整测试：**104 项测试中 103 项通过、1 项跳过**（macOS helper/OCR 相关）；Windows OCR 实机路径已单独验证。`_DEVMODEW` / `_MONITORINFOEXW` / `_DISPLAY_DEVICEW` 的 ctypes 尺寸分别核对为 220 / 104 / 840 字节。
 - 通过 DSH MCP（`mcp__vinput__*`）在该机器上完成了鼠标移动/点击/拖拽、中文+英文文本输入、Ctrl+A 组合键、宏、等待、截图、OCR 与关键帧查询的端到端测试；重启 daemon 后通过 live IPC + Python SDK 调用 `mouse.wheel(-3)`，VS Code 编辑器实际滚动、返回 `injected=true`。
 - 虚拟屏真实驱动路径已在本机 VDD 安装后完成 live 验收：daemon 通过 `display.create` 创建虚拟监视器并落到 `mode="mirror"`、`is_primary=false`；`display.status` 中物理主屏保持 `(0,0)` 主屏、VDD 位于右侧副屏；`SetDisplayConfig` 拓扑验证/应用和基线恢复均已验证。镜像面板真机测试（`tmp/test_mirror_panel_live.py`）覆盖窗口显示、关闭窗口自动拔掉 VDD、托盘回调重新拉起和主屏窗口渲染虚拟屏画面。`display.destroy` 与 screenshot 长链路已实测；独立副屏/混合模式仍未实现或验收。
 - 直连视频流真机验收：Windows 切换为复制/全镜像模式后，`display.status` 为 `mode="mirror"`、`clone_mode=true`、`is_primary=false`；`system.status.video_stream` 为 `running`、`backend=dxgi_duplication`、`fps=15`、`buffer_len=30`；约 70 秒内累计 844 帧、50 个关键帧、59 个事件（50 关键帧 + 8 窗口切换 + 1 stream_started），窗口事件正确记录了 Chrome 知乎、资源管理器、镜像控制面板、系统托盘窗口等操作；全分辨率关键帧 OCR 相比 1280×720 预览 OCR 明显更可读。`tests/test_ipc_assembly.py` 的工具清单校验更新为 24 个。
